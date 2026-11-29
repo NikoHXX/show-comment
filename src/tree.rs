@@ -519,17 +519,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn reads_ruoyi_style_pom_description() {
+    fn reads_simple_pom_description() {
         let pom = r#"
 <project>
-  <artifactId>ruoyi-api</artifactId>
+  <artifactId>demo-api</artifactId>
   <description>
-    ruoyi-api系统接口
+    demo-api system API
   </description>
   <dependencies></dependencies>
 </project>
 "#;
-        assert_eq!(pom_description(pom).as_deref(), Some("ruoyi-api系统接口"));
+        assert_eq!(pom_description(pom).as_deref(), Some("demo-api system API"));
     }
 
     #[test]
@@ -537,20 +537,20 @@ mod tests {
         let pom = r#"
 <project>
   <parent>
-    <artifactId>ruoyi-cloud-plus</artifactId>
+    <artifactId>demo-parent</artifactId>
   </parent>
   <modules>
-    <module>ruoyi-demo</module>
+    <module>demo-app</module>
   </modules>
-  <artifactId>ruoyi-example</artifactId>
+  <artifactId>demo-example</artifactId>
   <packaging>pom</packaging>
   <description>
-    ruoyi-example 例子模块
+    demo-example sample module
   </description>
   <dependencies></dependencies>
 </project>
 "#;
-        assert_eq!(pom_description(pom).as_deref(), Some("ruoyi-example 例子模块"));
+        assert_eq!(pom_description(pom).as_deref(), Some("demo-example sample module"));
     }
 
     #[test]
@@ -572,7 +572,7 @@ mod tests {
     #[test]
     fn noted_dirs_block_readme_override_logic() {
         let mut p = ScanProgress::default();
-        p.noted_dirs.push(normalize("/proj/ruoyi-example"));
-        assert!(p.noted_dirs.iter().any(|d| d == &normalize("/proj/ruoyi-example")));
+        p.noted_dirs.push(normalize("/proj/demo-example"));
+        assert!(p.noted_dirs.iter().any(|d| d == &normalize("/proj/demo-example")));
     }
 }

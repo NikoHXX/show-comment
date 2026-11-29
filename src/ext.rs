@@ -258,7 +258,7 @@ mod tests {
 
     #[test]
     fn parses_tree_tsv() {
-        let m = parse_tsv_map("# c\nscript\t脚本与工具\nruoyi-example\t例子模块\n");
+        let m = parse_tsv_map("# c\nscript\t脚本与工具\ndemo-example\t例子模块\n");
         assert_eq!(m.get("script").map(|s| s.as_str()), Some("脚本与工具"));
     }
 
