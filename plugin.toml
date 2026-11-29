@@ -1,0 +1,58 @@
+id = "nikohxx.show-comment"
+name = "Show Comment"
+version = "0.2.6"
+description = "Line-end docs plus Project-tree notes (pom/README/Java/tree.tsv/JSON.tsv) for OpenIDEA."
+authors = ["NikoHXX"]
+license = "Apache-2.0"
+categories = ["tools"]
+engines.openidea = "^1.7"
+wasm = "dist/plugin.wasm"
+activation = ["on-schedule:60", "on-event:file-opened", "on-event:file-saved", "on-event:editor-focused", "on-command:*"]
+
+[capabilities]
+required = ["project.read", "editor.read", "events", "storage"]
+
+[[contributes.commands]]
+id = "toggle"
+title = "Show Comment: Toggle All"
+category = "Show Comment"
+
+[[contributes.commands]]
+id = "toggle-tree"
+title = "Show Comment: Toggle Tree Notes"
+category = "Show Comment"
+
+[[contributes.commands]]
+id = "toggle-line-end"
+title = "Show Comment: Toggle Line-End Notes"
+category = "Show Comment"
+
+[[contributes.commands]]
+id = "refresh"
+title = "Show Comment: Refresh Current File"
+category = "Show Comment"
+
+[[contributes.commands]]
+id = "refresh-tree"
+title = "Show Comment: Refresh Project Tree Notes"
+category = "Show Comment"
+
+[[contributes.commands]]
+id = "reload-external"
+title = "Show Comment: Reload External Comment"
+category = "Show Comment"
+
+[[contributes.commands]]
+id = "status"
+title = "Show Comment: Status"
+category = "Show Comment"
+
+[[contributes.commands]]
+id = "set-prefix"
+title = "Show Comment: Set Line-End Prefix"
+category = "Show Comment"
+
+[[contributes.commands]]
+id = "set-max"
+title = "Show Comment: Set Summary Max Length"
+category = "Show Comment"

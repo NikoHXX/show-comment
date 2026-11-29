@@ -1,0 +1,11 @@
+# External tree notes — put this file next to the folders you want to label,
+# or under a parent dir. Folder named `-1` applies keys one level up.
+#
+# Format: name_or_relpath <TAB> note
+# Wildcards: % = any sequence, _ = one char (SQL LIKE)
+# Path segment `doc` = any single directory name
+#
+script	脚本与运维工具
+sql	数据库脚本
+doc/README.md	文档入口（任意一层 doc 目录下的 README）
+script%	匹配 script 前缀的目录/文件
