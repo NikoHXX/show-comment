@@ -177,6 +177,9 @@ fn list_one_glob(project: &Project, progress: &mut ScanProgress) -> usize {
         .map(|p| p.replace('\\', "/").to_ascii_lowercase())
         .collect();
     for path in project.find_files(glob, 4_000).unwrap_or_default() {
+        if docs::skip_tree_scan_path(&path) {
+            continue;
+        }
         let key = path.replace('\\', "/").to_ascii_lowercase();
         if seen.insert(key) {
             progress.source_paths.push(path);

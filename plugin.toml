@@ -1,10 +1,38 @@
 id = "nikohxx.show-comment"
 name = "Show Comment"
-version = "0.2.6"
-description = "Line-end docs plus Project-tree notes (pom/README/Java/tree.tsv/JSON.tsv) for OpenIDEA."
+version = "0.2.7"
+description = """
+在编辑器行末显示文档注释，并在项目树节点旁显示备注。
+
+功能：
+• Maven 模块目录 ← pom.xml 的 description 标签
+• 包目录 ← package-info.java
+• 源码（Java / Go / TS / Vue / Markdown 等）← 文件头或类型文档注释
+• README / .editorconfig / AGENTS.md / .env* ← 标题或首行注释
+• 外部表 ← *.tree.tsv / *.json.tsv
+
+打开项目后自动扫描；也可运行「Show Comment: 刷新项目树备注」。
+权限均为低风险：project.read / editor.read / events / storage（无网络、无进程）。
+
+Line-end docs + Project-tree notes for OpenIDEA (pom / README / Java / tree.tsv / JSON.tsv).
+"""
+change-notes = """
+0.2.7
+• 修复 Python 文件头模块 docstring 未写入项目树备注
+• 树扫描跳过 .venv* / node_modules / site-packages 等依赖目录
+• 修复 AGENTS.md / package-info.java / .env / *.tree.tsv 变更时树备注重扫
+• 修复 *.json.tsv 变更后刷新已打开编辑器的行末注释
+• Reload External / Status / decoration set 清理；图标与中英概述 / 新功能文案
+
+0.2.6
+• 首个公开发布：行末文档注释、项目树备注、外部 *.tree.tsv / *.json.tsv
+"""
 authors = ["NikoHXX"]
+homepage = "https://github.com/NikoHXX/show-comment"
 license = "Apache-2.0"
 categories = ["tools"]
+icon = "icons/icon.svg"
+icon-dark = "icons/icon_dark.svg"
 engines.openidea = "^1.7"
 wasm = "dist/plugin.wasm"
 activation = ["on-schedule:60", "on-event:file-opened", "on-event:file-saved", "on-event:editor-focused", "on-command:*"]

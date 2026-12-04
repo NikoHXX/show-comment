@@ -347,11 +347,12 @@ impl Plugin for ShowComment {
             }
             "status" => {
                 let cfg = self.cfg();
-                let scan = self
-                    .roots
-                    .values()
-                    .next()
+                let scan = ctx
+                    .project()
+                    .and_then(|p| Self::root_key(&p))
+                    .and_then(|k| self.roots.get(&k))
                     .map(|p| p.status_tooltip())
+                    .or_else(|| self.roots.values().next().map(|p| p.status_tooltip()))
                     .unwrap_or_else(|| "no scan yet".into());
                 Ok(Some(format!(
                     "tree={} line-end={} prefix={:?} max={} | {}",
@@ -382,12 +383,17 @@ impl Plugin for ShowComment {
             }
             "reload-external" => {
                 let project = ctx.project().ok_or("Open a project first")?;
-                // Force rescan so *.tree.tsv is reapplied.
-                let n = self.tick_tree(&project, true, BUDGET_COMMAND_MS);
+                // Force rescan so *.tree.tsv is reapplied; also refresh editors for *.json.tsv.
+                let n = if self.cfg().tree_enabled {
+                    self.tick_tree(&project, true, BUDGET_COMMAND_MS)
+                } else {
+                    0
+                };
+                self.refresh_open_editors(ctx);
                 host::notify(
                     NotificationLevel::Info,
                     "Show Comment",
-                    &format!("Reloaded external/tree notes ({n} updates this pass)."),
+                    &format!("Reloaded external notes (tree {n} this pass; editors refreshed)."),
                 );
                 Ok(None)
             }
@@ -415,17 +421,14 @@ impl Plugin for ShowComment {
                     let abs = absolute_path(change);
                     let name = abs.rsplit(['/', '\\']).next().unwrap_or("");
                     let lower = name.to_ascii_lowercase();
-                    if cfg.tree_enabled
-                        && (lower == "pom.xml"
-                            || lower == "readme.md"
-                            || lower == ".editorconfig"
-                            || lower == "build.gradle"
-                            || lower == "build.gradle.kts"
-                            || lower.ends_with(".tree.tsv"))
-                    {
+                    if cfg.tree_enabled && is_tree_rescan_name(&lower) {
                         if let Some(p) = project_of(&abs).or_else(|| ctx.project()) {
                             let _ = self.tick_tree(&p, true, BUDGET_EVENT_MS);
                         }
+                    }
+                    // Companion JSON notes live in editors, not the tree scan.
+                    if cfg.line_end_enabled && lower.ends_with(".json.tsv") {
+                        self.refresh_open_editors(ctx);
                     }
                     self.refresh_abs_path(&abs, "", ctx);
                 }
@@ -473,6 +476,22 @@ fn is_under(path: &str, root: &str) -> bool {
     path_c.strip_prefix(&root_c).is_some_and(|rest| {
         rest.is_empty() || root_c.ends_with('/') || rest.starts_with('/')
     })
+}
+
+fn is_tree_rescan_name(lower_name: &str) -> bool {
+    matches!(
+        lower_name,
+        "pom.xml"
+            | "readme.md"
+            | "agents.md"
+            | ".editorconfig"
+            | "package-info.java"
+            | "build.gradle"
+            | "build.gradle.kts"
+            | "deploy.env"
+            | ".env"
+    ) || lower_name.starts_with(".env.")
+        || lower_name.ends_with(".tree.tsv")
 }
 
 fn guess_language(path: &str) -> String {
@@ -558,5 +577,16 @@ mod tests {
         assert!(is_under(r"D:\Proj\a.java", r"d:\Proj"));
         assert!(is_under("D:/Proj/a.java", "d:/proj"));
         assert!(!is_under("D:/Other/a.java", "d:/proj"));
+    }
+
+    #[test]
+    fn tree_rescan_names_cover_meta_and_tsv() {
+        assert!(is_tree_rescan_name("pom.xml"));
+        assert!(is_tree_rescan_name("agents.md"));
+        assert!(is_tree_rescan_name("package-info.java"));
+        assert!(is_tree_rescan_name(".env.local"));
+        assert!(is_tree_rescan_name("notes.tree.tsv"));
+        assert!(!is_tree_rescan_name("demo.json.tsv"));
+        assert!(!is_tree_rescan_name("Main.java"));
     }
 }

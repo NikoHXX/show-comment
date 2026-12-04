@@ -432,22 +432,75 @@ fn docstring_inside(lines: &[&str], decl_line: usize) -> Option<String> {
             continue;
         }
         if t.starts_with("\"\"\"") || t.starts_with("'''") {
-            let quote = &t[..3];
-            if t.len() > 3 && t.ends_with(quote) && t.matches(quote).count() >= 2 {
-                return Some(t.trim_matches(|c| c == '"' || c == '\'').to_string());
-            }
-            let mut end = j + 1;
-            while end < lines.len() && !lines[end].contains(quote) {
-                end += 1;
-            }
-            if end >= lines.len() {
-                return None;
-            }
-            return Some(lines[j..=end].join("\n"));
+            return python_docstring_at(lines, j);
         }
         break;
     }
     None
+}
+
+/// Docstring that begins on `start` (`"""` / `'''`, single- or multi-line).
+fn python_docstring_at(lines: &[&str], start: usize) -> Option<String> {
+    let t = lines.get(start)?.trim();
+    if t.len() < 3 {
+        return None;
+    }
+    let quote = &t[..3];
+    if quote != "\"\"\"" && quote != "'''" {
+        return None;
+    }
+    // One-line: """text"""
+    if t.len() > 3 && t.ends_with(quote) && t.matches(quote).count() >= 2 {
+        return Some(t[3..t.len() - 3].trim().to_string());
+    }
+    let mut end = start + 1;
+    while end < lines.len() && !lines[end].contains(quote) {
+        end += 1;
+    }
+    if end >= lines.len() {
+        return None;
+    }
+    let mut body = Vec::new();
+    let first = t[3..].trim();
+    if !first.is_empty() {
+        body.push(first.to_string());
+    }
+    for line in &lines[start + 1..end] {
+        body.push((*line).to_string());
+    }
+    let last = lines[end].trim();
+    let last = last.strip_suffix(quote).unwrap_or(last).trim();
+    if !last.is_empty() {
+        body.push(last.to_string());
+    }
+    let joined = body.join("\n");
+    (!joined.trim().is_empty()).then_some(joined)
+}
+
+/// Skip dependency / build trees when listing sources for Project-tree notes.
+pub fn skip_tree_scan_path(path: &str) -> bool {
+    let n = path.replace('\\', "/").to_ascii_lowercase();
+    const PARTS: &[&str] = &[
+        "/.venv/",
+        "/.venv-",
+        "/venv/",
+        "/node_modules/",
+        "/target/",
+        "/dist/",
+        "/build/",
+        "/__pycache__/",
+        "/.git/",
+        "/.idea/",
+        "/.openidea/",
+        "/site-packages/",
+        "/.tox/",
+        "/.mypy_cache/",
+        "/.pytest_cache/",
+        "/vendor/",
+    ];
+    // Match segment prefixes like `.venv-gpu` via "/.venv-"
+    let padded = format!("/{n}/");
+    PARTS.iter().any(|p| padded.contains(*p))
 }
 
 /// File / type-level doc for the Project tree note.
@@ -513,8 +566,9 @@ pub fn file_top_doc(text: &str, family: LangFamily) -> Option<String> {
                 }
             }
         }
+        // Module docstring at file top (starts on this line) — not "inside" a decl below.
         if family == LangFamily::Python && (t.starts_with("\"\"\"") || t.starts_with("'''")) {
-            return docstring_inside(&lines, i.saturating_sub(1)).and_then(|s| summarize_doc(&s));
+            return python_docstring_at(&lines, i).and_then(|s| summarize_doc(&s));
         }
         if family == LangFamily::Html && t.contains("<!--") {
             let mut end = i;
@@ -904,5 +958,27 @@ export interface Props {
             file_top_doc(src, LangFamily::Vue).as_deref(),
             Some("用户卡片组件")
         );
+    }
+
+    #[test]
+    fn python_module_docstring_at_file_top() {
+        let src = "\"\"\"本地模型 Hub 配置。\n\n强制约定：仅 ModelScope。\n\"\"\"\n\nfrom __future__ import annotations\n";
+        assert_eq!(
+            file_top_doc(src, LangFamily::Python).as_deref(),
+            Some("本地模型 Hub 配置。")
+        );
+        let one = "\"\"\"压制 uvicorn access 噪音。\"\"\"\n\nimport logging\n";
+        assert_eq!(
+            file_top_doc(one, LangFamily::Python).as_deref(),
+            Some("压制 uvicorn access 噪音。")
+        );
+    }
+
+    #[test]
+    fn skips_venv_and_site_packages_paths() {
+        assert!(skip_tree_scan_path(r"D:\proj\.venv-gpu\Lib\site-packages\x.py"));
+        assert!(skip_tree_scan_path("/app/node_modules/leftpad/index.js"));
+        assert!(!skip_tree_scan_path(r"D:\proj\hub.py"));
+        assert!(!skip_tree_scan_path(r"D:\proj\chat\server.py"));
     }
 }

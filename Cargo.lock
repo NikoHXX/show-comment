@@ -106,7 +106,7 @@ dependencies = [
 
 [[package]]
 name = "openidea-plugin-nikohxx-show-comment"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "openidea-plugin",
 ]

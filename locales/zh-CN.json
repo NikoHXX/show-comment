@@ -1,0 +1,11 @@
+{
+  "Show Comment: Toggle All": "Show Comment: 全部开关",
+  "Show Comment: Toggle Tree Notes": "Show Comment: 切换树备注",
+  "Show Comment: Toggle Line-End Notes": "Show Comment: 切换行末注释",
+  "Show Comment: Refresh Current File": "Show Comment: 刷新当前文件",
+  "Show Comment: Refresh Project Tree Notes": "Show Comment: 刷新项目树备注",
+  "Show Comment: Reload External Comment": "Show Comment: 重载外部备注表",
+  "Show Comment: Status": "Show Comment: 状态",
+  "Show Comment: Set Line-End Prefix": "Show Comment: 设置行末前缀",
+  "Show Comment: Set Summary Max Length": "Show Comment: 设置摘要最大长度"
+}

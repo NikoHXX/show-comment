@@ -247,7 +247,6 @@ fn scan_file_for_named_doc(lines: &[&str], name: &str, family: LangFamily) -> Op
 
 pub fn clear_all() {
     let _ = host::clear_decorations(DECORATION_SET);
-    let _ = host::clear_file_decorations(DECORATION_SET);
     let _ = host::clear_file_decorations(tree::TREE_SET);
 }
 
