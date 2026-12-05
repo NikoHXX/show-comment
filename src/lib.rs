@@ -17,10 +17,11 @@ use openidea_plugin::{
 use std::collections::HashMap;
 use tree::ScanProgress;
 
-/// Soft budgets — host kills the WASM call at ~5s; stay well under that.
-const BUDGET_SCHEDULE_MS: u64 = 3500;
-const BUDGET_EVENT_MS: u64 = 1200;
-const BUDGET_COMMAND_MS: u64 = 3500;
+/// Soft step budgets. Scans run under `begin_task` so each `report` renews
+/// host CPU fuel; keep steps few so schedule/events stay snappy.
+const BUDGET_SCHEDULE_MS: u64 = 2500;
+const BUDGET_EVENT_MS: u64 = 800;
+const BUDGET_COMMAND_MS: u64 = 4000;
 const STATUS_ID: &str = "show-comment";
 
 #[derive(Default)]

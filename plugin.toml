@@ -1,6 +1,6 @@
 id = "nikohxx.show-comment"
 name = "Show Comment"
-version = "0.2.7"
+version = "0.2.8"
 description = """
 在编辑器行末显示文档注释，并在项目树节点旁显示备注。
 

@@ -7,10 +7,15 @@ use openidea_plugin::Project;
 
 pub const TREE_SET: &str = "show-comment-tree";
 
-/// Source files per annotate step — keep well under the host's ~5s call budget.
-pub const SOURCE_BATCH: usize = 80;
-/// How many extension globs to list per tick (listing is cheaper than annotate).
-pub const GLOBS_PER_LIST_STEP: usize = 3;
+/// Source files per annotate step. Keep small: host kills on ~5e9 WASM fuel
+/// between `task.report` renewals, not just wall-clock time.
+pub const SOURCE_BATCH: usize = 12;
+/// List at most one glob per step so a fat `**/*.java` find cannot dominate a call.
+pub const GLOBS_PER_LIST_STEP: usize = 1;
+/// Cap paths returned by a single `find_files` (host walk + guest HashSet).
+pub const FIND_LIMIT: u32 = 500;
+/// Soft cap on total sources we annotate for tree notes.
+pub const MAX_SOURCES: usize = 12_000;
 
 #[derive(Default, Clone)]
 pub struct ScanProgress {
@@ -101,23 +106,24 @@ impl ScanProgress {
 pub fn advance_scan(
     project: &Project,
     progress: &mut ScanProgress,
+    task: &openidea_plugin::host::Task,
 ) -> Result<u32, openidea_plugin::Error> {
     let mut updated = 0u32;
 
     if !progress.modules_done {
-        updated += scan_modules(project, progress);
+        updated += scan_modules(project, progress, task);
         progress.modules_done = true;
         return Ok(updated);
     }
 
     if !progress.meta_done {
-        updated += scan_meta_files(project, progress);
+        updated += scan_meta_files(project, progress, task);
         progress.meta_done = true;
         return Ok(updated);
     }
 
     if !progress.tsv_done {
-        updated += scan_tree_tsv(project);
+        updated += scan_tree_tsv(project, task);
         progress.tsv_done = true;
         return Ok(updated);
     }
@@ -127,7 +133,12 @@ pub fn advance_scan(
             if progress.list_glob_idx >= docs::TREE_SOURCE_GLOBS.len() {
                 break;
             }
+            if task.is_cancelled() {
+                return Ok(updated);
+            }
             let _ = list_one_glob(project, progress);
+            let (done, tot) = progress.counts();
+            task.report(done, Some(tot.max(done.saturating_add(1))), Some(&progress.status_text()));
         }
         if progress.list_glob_idx >= docs::TREE_SOURCE_GLOBS.len() {
             if progress.source_paths.is_empty() {
@@ -152,8 +163,8 @@ pub fn advance_scan(
 
     if progress.source_cursor < progress.source_paths.len() {
         let end = (progress.source_cursor + SOURCE_BATCH).min(progress.source_paths.len());
-        let batch = &progress.source_paths[progress.source_cursor..end];
-        updated += annotate_source_paths(project, batch);
+        let batch = progress.source_paths[progress.source_cursor..end].to_vec();
+        updated += annotate_source_paths(project, &batch, task);
         progress.source_cursor = end;
         return Ok(updated);
     }
@@ -176,7 +187,7 @@ fn list_one_glob(project: &Project, progress: &mut ScanProgress) -> usize {
         .iter()
         .map(|p| p.replace('\\', "/").to_ascii_lowercase())
         .collect();
-    for path in project.find_files(glob, 4_000).unwrap_or_default() {
+    for path in project.find_files(glob, FIND_LIMIT).unwrap_or_default() {
         if docs::skip_tree_scan_path(&path) {
             continue;
         }
@@ -185,7 +196,7 @@ fn list_one_glob(project: &Project, progress: &mut ScanProgress) -> usize {
             progress.source_paths.push(path);
             added += 1;
         }
-        if progress.source_paths.len() >= 20_000 {
+        if progress.source_paths.len() >= MAX_SOURCES {
             // Skip remaining globs — we're full.
             progress.list_glob_idx = docs::TREE_SOURCE_GLOBS.len();
             break;
@@ -194,16 +205,22 @@ fn list_one_glob(project: &Project, progress: &mut ScanProgress) -> usize {
     added
 }
 
-pub fn drain_for_ms(project: &Project, progress: &mut ScanProgress, budget_ms: u64) -> u32 {
-    let start = std::time::Instant::now();
-    let budget = std::time::Duration::from_millis(budget_ms);
+/// Run up to `max_steps` scan steps under a background task so the host renews
+/// CPU fuel on each `report` / `is_cancelled` (see OpenIDEA sandbox limits).
+pub fn drain_steps(project: &Project, progress: &mut ScanProgress, max_steps: u32) -> u32 {
+    if progress.is_complete() || max_steps == 0 {
+        return 0;
+    }
+    let task = host::begin_task("Show Comment: scanning tree notes", true);
     let mut total = 0u32;
     let mut steps = 0u32;
-    while start.elapsed() < budget && steps < 64 {
-        if progress.is_complete() {
+    while steps < max_steps {
+        if task.is_cancelled() || progress.is_complete() {
             break;
         }
-        match advance_scan(project, progress) {
+        let (done, tot) = progress.counts();
+        task.report(done, Some(tot.max(done.saturating_add(1))), Some(&progress.status_text()));
+        match advance_scan(project, progress, &task) {
             Ok(n) => total += n,
             Err(e) => {
                 host::log(
@@ -215,71 +232,121 @@ pub fn drain_for_ms(project: &Project, progress: &mut ScanProgress, budget_ms: u
         }
         steps += 1;
     }
+    if !progress.is_complete() {
+        let (done, tot) = progress.counts();
+        task.report(done, Some(tot.max(1)), Some(&progress.status_text()));
+    } else {
+        task.report(
+            progress.source_paths.len() as u32,
+            Some(progress.source_paths.len() as u32),
+            Some("Show Comment: tree scan complete"),
+        );
+    }
     total
 }
 
-fn scan_modules(project: &Project, progress: &mut ScanProgress) -> u32 {
+/// Backward-compatible wrapper: map a wall-clock budget to a step cap, then
+/// drain under a fuel-renewing background task.
+pub fn drain_for_ms(project: &Project, progress: &mut ScanProgress, budget_ms: u64) -> u32 {
+    // ~1 step per 150ms of intended budget, hard-capped.
+    let max_steps = ((budget_ms / 150).clamp(1, 48)) as u32;
+    drain_steps(project, progress, max_steps)
+}
+
+fn scan_modules(
+    project: &Project,
+    progress: &mut ScanProgress,
+    task: &openidea_plugin::host::Task,
+) -> u32 {
     let mut updated = 0u32;
-
-    for path in project.find_files("**/pom.xml", 300).unwrap_or_default() {
-        let Ok(text) = project.read_file(&path) else { continue };
-        if let Some(doc) = pom_description(&text) {
-            if let Some(dir) = parent_dir(&path) {
-                let n = normalize(&dir);
-                if progress.noted_dirs.iter().any(|d| d == &n) {
-                    continue;
-                }
-                if set_note(&dir, &doc) {
-                    updated += 1;
-                    progress.noted_dirs.push(n);
-                }
-            }
-        }
+    updated += annotate_module_builds(
+        project,
+        progress,
+        task,
+        "**/pom.xml",
+        120,
+        |text| pom_description(text),
+    );
+    if task.is_cancelled() {
+        return updated;
     }
-    for path in project.find_files("**/build.gradle", 80).unwrap_or_default() {
-        let Ok(text) = project.read_file(&path) else { continue };
-        if let Some(doc) = gradle_description(&text) {
-            if let Some(dir) = parent_dir(&path) {
-                let n = normalize(&dir);
-                if progress.noted_dirs.iter().any(|d| d == &n) {
-                    continue;
-                }
-                if set_note(&dir, &doc) {
-                    updated += 1;
-                    progress.noted_dirs.push(n);
-                }
-            }
-        }
+    updated += annotate_module_builds(
+        project,
+        progress,
+        task,
+        "**/build.gradle",
+        60,
+        |text| gradle_description(text),
+    );
+    if task.is_cancelled() {
+        return updated;
     }
-    for path in project.find_files("**/build.gradle.kts", 80).unwrap_or_default() {
-        let Ok(text) = project.read_file(&path) else { continue };
-        if let Some(doc) = gradle_description(&text) {
-            if let Some(dir) = parent_dir(&path) {
-                let n = normalize(&dir);
-                if progress.noted_dirs.iter().any(|d| d == &n) {
-                    continue;
-                }
-                if set_note(&dir, &doc) {
-                    updated += 1;
-                    progress.noted_dirs.push(n);
-                }
-            }
-        }
-    }
-
+    updated += annotate_module_builds(
+        project,
+        progress,
+        task,
+        "**/build.gradle.kts",
+        60,
+        |text| gradle_description(text),
+    );
     updated
 }
 
-fn scan_meta_files(project: &Project, progress: &mut ScanProgress) -> u32 {
+fn annotate_module_builds(
+    project: &Project,
+    progress: &mut ScanProgress,
+    task: &openidea_plugin::host::Task,
+    glob: &str,
+    limit: u32,
+    extract: impl Fn(&str) -> Option<String>,
+) -> u32 {
+    let mut updated = 0u32;
+    let paths = project.find_files(glob, limit).unwrap_or_default();
+    for (i, path) in paths.iter().enumerate() {
+        if task.is_cancelled() {
+            break;
+        }
+        if i % 8 == 0 {
+            task.report(i as u32, Some(paths.len() as u32), Some("Show Comment: modules"));
+        }
+        let Ok(text) = project.read_file(path) else { continue };
+        if let Some(doc) = extract(&text) {
+            if let Some(dir) = parent_dir(path) {
+                let n = normalize(&dir);
+                if progress.noted_dirs.iter().any(|d| d == &n) {
+                    continue;
+                }
+                if set_note(&dir, &doc) {
+                    updated += 1;
+                    progress.noted_dirs.push(n);
+                }
+            }
+        }
+    }
+    updated
+}
+
+fn scan_meta_files(
+    project: &Project,
+    progress: &mut ScanProgress,
+    task: &openidea_plugin::host::Task,
+) -> u32 {
     let mut updated = 0u32;
 
-    for path in project.find_files("**/README.md", 120).unwrap_or_default() {
-        let Ok(text) = project.read_file(&path) else { continue };
+    let readmes = project.find_files("**/README.md", 80).unwrap_or_default();
+    for (i, path) in readmes.iter().enumerate() {
+        if task.is_cancelled() {
+            return updated;
+        }
+        if i % 8 == 0 {
+            task.report(i as u32, Some(readmes.len() as u32), Some("Show Comment: README"));
+        }
+        let Ok(text) = project.read_file(path) else { continue };
         if let Some(doc) = docs::file_top_doc(&text, docs::LangFamily::Markdown) {
-            if set_note(&path, &doc) {
+            if set_note(path, &doc) {
                 updated += 1;
             }
-            if let Some(dir) = parent_dir(&path) {
+            if let Some(dir) = parent_dir(path) {
                 let n = normalize(&dir);
                 // Never overwrite pom/gradle module notes with README headings.
                 if progress.noted_dirs.iter().any(|d| d == &n) {
@@ -293,6 +360,9 @@ fn scan_meta_files(project: &Project, progress: &mut ScanProgress) -> u32 {
         }
     }
     for path in project.find_files("**/AGENTS.md", 40).unwrap_or_default() {
+        if task.is_cancelled() {
+            return updated;
+        }
         let Ok(text) = project.read_file(&path) else { continue };
         if let Some(doc) = docs::file_top_doc(&text, docs::LangFamily::Markdown) {
             if set_note(&path, &doc) {
@@ -301,6 +371,9 @@ fn scan_meta_files(project: &Project, progress: &mut ScanProgress) -> u32 {
         }
     }
     for path in project.find_files("**/.editorconfig", 30).unwrap_or_default() {
+        if task.is_cancelled() {
+            return updated;
+        }
         let Ok(text) = project.read_file(&path) else { continue };
         if let Some(doc) = docs::file_top_doc(&text, docs::LangFamily::Config) {
             if set_note(&path, &doc) {
@@ -348,13 +421,20 @@ fn scan_dotenv_by_path(project: &Project) -> u32 {
     updated
 }
 
-fn scan_tree_tsv(project: &Project) -> u32 {
+fn scan_tree_tsv(project: &Project, task: &openidea_plugin::host::Task) -> u32 {
     let mut updated = 0u32;
-    for path in project.find_files("**/*.tree.tsv", 200).unwrap_or_default() {
-        let Ok(text) = project.read_file(&path) else { continue };
+    let paths = project.find_files("**/*.tree.tsv", 80).unwrap_or_default();
+    for (i, path) in paths.iter().enumerate() {
+        if task.is_cancelled() {
+            break;
+        }
+        if i % 4 == 0 {
+            task.report(i as u32, Some(paths.len() as u32), Some("Show Comment: tree.tsv"));
+        }
+        let Ok(text) = project.read_file(path) else { continue };
         let map = ext::parse_tsv_map(&text);
         for (key, note) in map {
-            for target in ext::expand_tree_targets(project, &path, &key) {
+            for target in ext::expand_tree_targets(project, path, &key) {
                 if set_note(&target, &note) {
                     updated += 1;
                 }
@@ -364,11 +444,20 @@ fn scan_tree_tsv(project: &Project) -> u32 {
     updated
 }
 
-fn annotate_source_paths(project: &Project, paths: &[String]) -> u32 {
+fn annotate_source_paths(
+    project: &Project,
+    paths: &[String],
+    task: &openidea_plugin::host::Task,
+) -> u32 {
     let mut updated = 0u32;
-    for path in paths {
+    for (i, path) in paths.iter().enumerate() {
+        if task.is_cancelled() {
+            break;
+        }
+        // Renew fuel every file — read/parse of large Java sources is guest-CPU heavy.
+        task.report(i as u32, Some(paths.len() as u32), Some("Show Comment: sources"));
         let Ok(text) = project.read_file(path) else { continue };
-        if text.len() > 512 * 1024 {
+        if text.len() > 256 * 1024 {
             continue;
         }
         let name = path.rsplit(['/', '\\']).next().unwrap_or("");
