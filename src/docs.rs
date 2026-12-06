@@ -49,8 +49,10 @@ pub fn lang_family(language: &str, path: &str) -> LangFamily {
     {
         return LangFamily::Markdown;
     }
-    if matches!(lang.as_str(), "ruby" | "yaml" | "yml" | "shellscript" | "shell" | "bash" | "toml")
+    if matches!(lang.as_str(), "ruby" | "yaml" | "yml" | "shellscript" | "shell" | "bash" | "toml" | "dockerfile")
         || matches!(ext, "rb" | "yaml" | "yml" | "sh" | "bash" | "zsh" | "toml")
+        || name == "dockerfile"
+        || name.starts_with("dockerfile.")
     {
         return LangFamily::Hash;
     }
@@ -198,6 +200,9 @@ pub const TREE_SOURCE_GLOBS: &[&str] = &[
     "**/.env",
     "**/.env.*",
     "**/.editorconfig",
+    "**/Dockerfile",
+    "**/Dockerfile.*",
+    "**/dockerfile",
 ];
 
 /// Common dotenv / deploy env basenames (often gitignored — probe via read, not find_files).
@@ -217,7 +222,7 @@ pub const DOTENV_BASENAMES: &[&str] = &[
 pub fn summarize_doc(raw: &str) -> Option<String> {
     let mut out = String::new();
     for line in raw.lines() {
-        let t = strip_doc_markers(line);
+        let t = clean_doc_prose(&strip_doc_markers(line));
         if t.is_empty() {
             if !out.is_empty() {
                 break;
@@ -225,13 +230,11 @@ pub fn summarize_doc(raw: &str) -> Option<String> {
             continue;
         }
         let lower = t.to_ascii_lowercase();
-        if lower.starts_with("@author")
-            || lower.starts_with("@since")
-            || lower.starts_with("@version")
-            || lower.starts_with("@see ")
+        if lower.starts_with('@')
             || lower == "*/"
             || lower == "-->"
         {
+            // Skip @author / @param / @return / … and leftover markers.
             continue;
         }
         if !out.is_empty() {
@@ -245,6 +248,45 @@ pub fn summarize_doc(raw: &str) -> Option<String> {
         return None;
     }
     Some(truncate(out, SUMMARY_MAX))
+}
+
+/// Strip HTML / Javadoc inline tags so `<p>` alone is not treated as the summary.
+/// Patterns: `<…>` tags and `{@tag …}` inline tags (same intent as `/<[^>]+>/` / `/\{@\w+[^}]*\}/`).
+fn clean_doc_prose(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'<' => {
+                // /<[^>]*>/
+                i += 1;
+                while i < bytes.len() && bytes[i] != b'>' {
+                    i += 1;
+                }
+                if i < bytes.len() {
+                    i += 1;
+                }
+                out.push(' ');
+            }
+            b'{' if bytes.get(i + 1) == Some(&b'@') => {
+                // /\{@[A-Za-z]+[^}]*\}/
+                i += 2;
+                while i < bytes.len() && bytes[i] != b'}' {
+                    i += 1;
+                }
+                if i < bytes.len() {
+                    i += 1;
+                }
+                out.push(' ');
+            }
+            _ => {
+                out.push(s[i..].chars().next().unwrap());
+                i += s[i..].chars().next().unwrap().len_utf8();
+            }
+        }
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 fn strip_doc_markers(line: &str) -> String {
@@ -851,6 +893,21 @@ mod tests {
     fn summarizes_javadoc() {
         let raw = "/**\n * Greets the user.\n * @author x\n */";
         assert_eq!(summarize_doc(raw).as_deref(), Some("Greets the user."));
+    }
+
+    #[test]
+    fn summarizes_javadoc_skipping_html_p_tags() {
+        let raw = "/**\n * <p>\n * 流程业务表（关联流程业务表和流程状态等信息）服务类\n * </p>\n *\n * @author Hxx\n * @since 2024-09-13 11:39:13\n */";
+        assert_eq!(
+            summarize_doc(raw).as_deref(),
+            Some("流程业务表（关联流程业务表和流程状态等信息）服务类")
+        );
+    }
+
+    #[test]
+    fn summarizes_javadoc_inline_html() {
+        let raw = "/**\n * 查询<code>FlwBusiness</code>详情\n */";
+        assert_eq!(summarize_doc(raw).as_deref(), Some("查询 FlwBusiness 详情"));
     }
 
     #[test]

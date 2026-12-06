@@ -1,17 +1,43 @@
 # Changelog
 
+## 0.2.9
+
+### Fixed
+- Strip HTML tags (`<p>`, `<code>`, …) and Javadoc/JSDoc inline tags (`{@link}`, …) from documentation summaries, so Project-tree notes show the real description instead of a bare tag such as `<p>`.
+
+### Improved
+- Richer `pom.xml` parsing: tags with attributes, `CDATA`, and fallbacks to `name` → XML comment → `artifactId` when `description` is missing.
+- Write Maven/Gradle notes on both the build-file row and the module directory.
+- Raise module-scan limits; when a folder expands, prefer reading sibling `pom.xml` / Gradle files before capping child annotation.
+
+### Added
+- `Dockerfile` / `Dockerfile.*` notes from `LABEL description` (including OCI image description) or leading `#` comments.
+- `project-tree-expanded` subscription (OpenIDEA API 1.21): annotate direct children as Project-view folders open.
+
+## 0.2.8
+
+### Added
+- `project-tree-expanded` support so expanding a folder can fill notes without waiting for a full-repo scan.
+
+### Changed
+- Default work is a fast layer only (`modules` / `package-info` / `README` / `tree.tsv`).
+- Full-repo source annotation is opt-in via **Show Comment: Scan Sources**.
+
 ## 0.2.7
 
-- Fix Python module docstring at file top for Project-tree notes
-- Skip `.venv*` / `node_modules` / `site-packages` (and similar) when scanning
-- Fix tree rescan for `AGENTS.md`, `package-info.java`, `.env*`, `*.tree.tsv`
+### Fixed
+- Python module docstring at file top for Project-tree notes
+- Tree rescan for `AGENTS.md`, `package-info.java`, `.env*`, `*.tree.tsv`
 - Refresh open editors when `*.json.tsv` changes; Reload External also refreshes editors
 - Status prefers the current project; clear-all no longer touches the wrong decoration set
+
+### Improved
+- Skip `.venv*` / `node_modules` / `site-packages` (and similar) when scanning
 - Icons + official `description` / `change-notes` (zh + en)
 
 ## 0.2.6
 
-First public release / 首个公开发布版本.
+First public release.
 
 - Line-end virtual comments from file/type documentation
 - Project-tree notes from `pom.xml`, `package-info.java`, README, config headers, and more

@@ -18,10 +18,10 @@ use std::collections::HashMap;
 use tree::ScanProgress;
 
 /// Soft step budgets. Scans run under `begin_task` so each `report` renews
-/// host CPU fuel; keep steps few so schedule/events stay snappy.
-const BUDGET_SCHEDULE_MS: u64 = 2500;
+/// host CPU fuel. Open/focus no longer ticks the tree (avoids click spikes).
+const BUDGET_SCHEDULE_MS: u64 = 3000;
 const BUDGET_EVENT_MS: u64 = 800;
-const BUDGET_COMMAND_MS: u64 = 4000;
+const BUDGET_COMMAND_MS: u64 = 5000;
 const STATUS_ID: &str = "show-comment";
 
 #[derive(Default)]
@@ -65,6 +65,71 @@ impl ShowComment {
         let n = tree::drain_for_ms(project, progress, budget_ms);
         self.refresh_status();
         n
+    }
+
+    /// Longer drain under one `begin_task` (fuel renews on `report`). Host allows ~60s
+    /// while a task is open — use that so we don't stall at e.g. SC 192/2022 for a minute.
+    fn tick_tree_command(&mut self, project: &Project, force: bool) -> u32 {
+        if !self.cfg().tree_enabled {
+            self.clear_status();
+            return 0;
+        }
+        let Some(key) = Self::root_key(project) else {
+            return 0;
+        };
+        if force {
+            self.roots.insert(key.clone(), ScanProgress::default());
+        }
+        let progress = self.roots.entry(key).or_default();
+        let n = tree::drain_steps(project, progress, 500);
+        self.refresh_status();
+        n
+    }
+
+    fn scan_left_hint(&mut self, project: &Project) -> String {
+        let Some(p) = self.progress_mut(project) else {
+            return "no scan state".into();
+        };
+        if p.is_complete() {
+            return "scan complete".into();
+        }
+        if !p.source_listed {
+            return format!("listing sources… ({})", p.status_text());
+        }
+        let left = p.remaining_sources();
+        format!("~{left} source files left; continues on schedule")
+    }
+
+    /// `project-tree-expanded` (API 1.21): JSON array of absolute directory paths
+    /// whose Project-view children just became visible (or a snapshot of already
+    /// expanded folders when the plugin first subscribes).
+    fn on_project_tree_expanded(&mut self, data: &str, tree_enabled: bool, ctx: &Invocation) {
+        if !tree_enabled {
+            return;
+        }
+        let Ok(dirs) = serde_json::from_str::<Vec<String>>(data) else {
+            host::log(
+                openidea_plugin::LogLevel::Warn,
+                &format!("show-comment: bad project-tree-expanded payload: {data}"),
+            );
+            return;
+        };
+        if dirs.is_empty() {
+            return;
+        }
+        let project = dirs
+            .first()
+            .and_then(|d| project_of(d))
+            .or_else(|| ctx.project());
+        let Some(p) = project else {
+            host::log(
+                openidea_plugin::LogLevel::Warn,
+                "show-comment: project-tree-expanded with no matching project",
+            );
+            return;
+        };
+        // Silent (no begin_task) so expand doesn't flash the bottom progress bar.
+        let _ = tree::annotate_expanded_dirs(&p, &dirs);
     }
 
     fn tick_all_projects(&mut self, budget_ms: u64) -> u32 {
@@ -128,11 +193,9 @@ impl ShowComment {
             return;
         }
         let project = project_of(path).or_else(|| ctx.project());
-        if cfg.tree_enabled {
-            if let Some(ref p) = project {
-                let _ = self.tick_tree(p, false, BUDGET_EVENT_MS);
-            }
-        }
+        // Do NOT tick the project-tree scan here. Open/focus/save used to call
+        // `tick_tree` on every click; with `begin_task` fuel renewal that spikes
+        // CPU for seconds. Tree scan belongs on schedule / explicit refresh.
         let text = if let Some(ref p) = project {
             p.document(path)
                 .map(|d| d.text)
@@ -165,11 +228,6 @@ impl ShowComment {
         let text = editor.document()?.text;
         let project = ctx.project().or_else(|| project_of(&path));
         let cfg = self.cfg();
-        if cfg.tree_enabled {
-            if let Some(ref p) = project {
-                let _ = self.tick_tree(p, false, BUDGET_EVENT_MS);
-            }
-        }
         paint::refresh_file(&path, &text, &lang, project.as_ref(), &cfg)?;
         Ok(None)
     }
@@ -206,6 +264,9 @@ impl Plugin for ShowComment {
         let _ = host::subscribe(EventKind::FileSaved);
         let _ = host::subscribe(EventKind::EditorFocused);
         let _ = host::subscribe(EventKind::Scheduled);
+        // API 1.21: payload is Event::Other { kind: "project-tree-expanded", data: JSON string[] }.
+        // Host also delivers currently expanded folders once on subscribe.
+        let _ = host::subscribe(EventKind::ProjectTreeExpanded);
         let _ = host::subscribe_paths_with_options(
             "document-changed",
             &SubscriptionOptions::new([
@@ -246,6 +307,9 @@ impl Plugin for ShowComment {
                 "**/.env.*",
                 "**/deploy.env",
                 "**/pom.xml",
+                "**/Dockerfile",
+                "**/Dockerfile.*",
+                "**/dockerfile",
                 "**/README.md",
                 "**/AGENTS.md",
                 "**/.editorconfig",
@@ -254,7 +318,14 @@ impl Plugin for ShowComment {
             ])
             .with_debounce_ms(200),
         );
+        // Opening a project / waking the plugin used to rely on FileOpened→tick_tree.
+        // That was removed to stop click CPU spikes; kick the scan here instead.
         if self.cfg().tree_enabled {
+            if let Ok(projects) = host::projects() {
+                for p in projects {
+                    let _ = self.tick_tree_command(&p, false);
+                }
+            }
             self.refresh_status();
         }
         Ok(())
@@ -271,7 +342,7 @@ impl Plugin for ShowComment {
                 if on {
                     self.refresh_open_editors(ctx);
                     let n = if let Some(project) = ctx.project() {
-                        self.tick_tree(&project, true, BUDGET_COMMAND_MS)
+                        self.tick_tree_command(&project, true)
                     } else {
                         self.tick_all_projects(BUDGET_COMMAND_MS)
                     };
@@ -294,7 +365,7 @@ impl Plugin for ShowComment {
                 cfg.save()?;
                 if cfg.tree_enabled {
                     let n = if let Some(project) = ctx.project() {
-                        self.tick_tree(&project, true, BUDGET_COMMAND_MS)
+                        self.tick_tree_command(&project, true)
                     } else {
                         self.tick_all_projects(BUDGET_COMMAND_MS)
                     };
@@ -369,24 +440,33 @@ impl Plugin for ShowComment {
                 if !self.cfg().tree_enabled {
                     return Ok(Some("Tree notes are off. Toggle Tree first.".into()));
                 }
-                let n = self.tick_tree(&project, true, BUDGET_COMMAND_MS);
-                let left = self
-                    .progress_mut(&project)
-                    .map(|p| p.remaining_sources())
-                    .unwrap_or(0);
-                let msg = if left > 0 {
-                    format!("Updated {n} notes; ~{left} source files left (continues in background).")
-                } else {
-                    format!("Updated tree notes for {n} paths.")
-                };
+                let n = self.tick_tree_command(&project, true);
+                let hint = self.scan_left_hint(&project);
+                let msg = format!("Updated {n} notes; {hint}.");
                 host::notify(NotificationLevel::Info, "Show Comment", &msg);
-                Ok(None)
+                Ok(Some(msg))
+            }
+            "scan-sources" => {
+                let project = ctx.project().ok_or("Open a project first")?;
+                if !self.cfg().tree_enabled {
+                    return Ok(Some("Tree notes are off. Toggle Tree first.".into()));
+                }
+                let Some(key) = Self::root_key(&project) else {
+                    return Ok(Some("No project root.".into()));
+                };
+                let progress = self.roots.entry(key).or_default();
+                let n = tree::enable_deep_sources(&project, progress, 500);
+                self.refresh_status();
+                let hint = self.scan_left_hint(&project);
+                let msg = format!("Deep source scan: {n} notes this pass; {hint}.");
+                host::notify(NotificationLevel::Info, "Show Comment", &msg);
+                Ok(Some(msg))
             }
             "reload-external" => {
                 let project = ctx.project().ok_or("Open a project first")?;
                 // Force rescan so *.tree.tsv is reapplied; also refresh editors for *.json.tsv.
                 let n = if self.cfg().tree_enabled {
-                    self.tick_tree(&project, true, BUDGET_COMMAND_MS)
+                    self.tick_tree_command(&project, true)
                 } else {
                     0
                 };
@@ -410,11 +490,37 @@ impl Plugin for ShowComment {
         for e in events {
             match e {
                 Event::Scheduled => {
+                    // Prefer a deep continuation burst — short ms budgets left big trees
+                    // sitting at SC n/total until the next 60s tick.
                     if cfg.tree_enabled {
-                        let _ = self.tick_all_projects(BUDGET_SCHEDULE_MS);
+                        if let Ok(projects) = host::projects() {
+                            for p in projects {
+                                let done = self
+                                    .progress_mut(&p)
+                                    .map(|s| s.is_complete())
+                                    .unwrap_or(false);
+                                if !done {
+                                    let _ = self.tick_tree_command(&p, false);
+                                }
+                            }
+                        }
+                        self.refresh_status();
                     }
                 }
                 Event::FileOpened(path) | Event::FileSaved(path) => {
+                    // First open after idle: if tree scan never started, nudge it once.
+                    // Do not tick on every subsequent open/focus (CPU spike).
+                    if cfg.tree_enabled {
+                        if let Some(p) = project_of(path).or_else(|| ctx.project()) {
+                            let idle = self
+                                .progress_mut(&p)
+                                .map(|s| !s.modules_done && s.source_paths.is_empty())
+                                .unwrap_or(true);
+                            if idle {
+                                let _ = self.tick_tree(&p, false, BUDGET_SCHEDULE_MS);
+                            }
+                        }
+                    }
                     self.refresh_abs_path(path, "", ctx);
                 }
                 Event::EditorFocused(Some(path)) => self.refresh_abs_path(path, "", ctx),
@@ -432,6 +538,9 @@ impl Plugin for ShowComment {
                         self.refresh_open_editors(ctx);
                     }
                     self.refresh_abs_path(&abs, "", ctx);
+                }
+                Event::Other { kind, data } if kind == "project-tree-expanded" => {
+                    self.on_project_tree_expanded(data, cfg.tree_enabled, ctx);
                 }
                 _ => {}
             }
@@ -491,7 +600,9 @@ fn is_tree_rescan_name(lower_name: &str) -> bool {
             | "build.gradle.kts"
             | "deploy.env"
             | ".env"
+            | "dockerfile"
     ) || lower_name.starts_with(".env.")
+        || lower_name.starts_with("dockerfile.")
         || lower_name.ends_with(".tree.tsv")
 }
 
@@ -559,7 +670,10 @@ mod tests {
         let host = MockHost::install().with_capabilities(&["project.read", "editor.read", "events", "storage"]);
         let mut p = ShowComment::default();
         p.activate(&host.context("nikohxx.show-comment")).unwrap();
-        assert!(p.roots.is_empty());
+        // No open project in the mock → nothing to scan yet.
+        // (If MockHost later seeds a project, activate may start a fast-layer pass.)
+        assert!(host.subscriptions().contains(&EventKind::ProjectTreeExpanded));
+        assert!(host.subscriptions().contains(&EventKind::FileOpened));
     }
 
     #[test]
@@ -583,6 +697,8 @@ mod tests {
     #[test]
     fn tree_rescan_names_cover_meta_and_tsv() {
         assert!(is_tree_rescan_name("pom.xml"));
+        assert!(is_tree_rescan_name("dockerfile"));
+        assert!(is_tree_rescan_name("dockerfile.prod"));
         assert!(is_tree_rescan_name("agents.md"));
         assert!(is_tree_rescan_name("package-info.java"));
         assert!(is_tree_rescan_name(".env.local"));

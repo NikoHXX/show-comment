@@ -3,9 +3,13 @@
   "Show Comment: Toggle Tree Notes": "Show Comment: 切换树备注",
   "Show Comment: Toggle Line-End Notes": "Show Comment: 切换行末注释",
   "Show Comment: Refresh Current File": "Show Comment: 刷新当前文件",
+  "Show Comment: Refresh Tree Notes": "Show Comment: 刷新项目树备注",
   "Show Comment: Refresh Project Tree Notes": "Show Comment: 刷新项目树备注",
+  "Show Comment: Scan Sources": "Show Comment: 扫描源码",
+  "Show Comment: Reload External": "Show Comment: 重载外部备注表",
   "Show Comment: Reload External Comment": "Show Comment: 重载外部备注表",
   "Show Comment: Status": "Show Comment: 状态",
   "Show Comment: Set Line-End Prefix": "Show Comment: 设置行末前缀",
+  "Show Comment: Set Max Length": "Show Comment: 设置摘要最大长度",
   "Show Comment: Set Summary Max Length": "Show Comment: 设置摘要最大长度"
 }

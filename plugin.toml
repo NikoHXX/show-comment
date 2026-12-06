@@ -1,28 +1,43 @@
 id = "nikohxx.show-comment"
 name = "Show Comment"
-version = "0.2.8"
+version = "0.2.9"
 description = """
 在编辑器行末显示文档注释，并在项目树节点旁显示备注。
 
-功能：
-• Maven 模块目录 ← pom.xml 的 description 标签
-• 包目录 ← package-info.java
-• 源码（Java / Go / TS / Vue / Markdown 等）← 文件头或类型文档注释
-• README / .editorconfig / AGENTS.md / .env* ← 标题或首行注释
-• 外部表 ← *.tree.tsv / *.json.tsv
+主要能力：
+• Maven / Gradle 模块 ← pom.xml、build.gradle(.kts) 的 description / name
+• 容器镜像 ← Dockerfile / Dockerfile.* 的 LABEL 或文件头注释
+• Java 包目录 ← package-info.java
+• 源码文件 ← Java / Kotlin / Go / TypeScript / Vue / Python 等文件头或类型文档注释
+• 文档与配置 ← README、AGENTS.md、.editorconfig、.env*
+• 外部备注表 ← *.tree.tsv / *.json.tsv
 
-打开项目后自动扫描；也可运行「Show Comment: 刷新项目树备注」。
-权限均为低风险：project.read / editor.read / events / storage（无网络、无进程）。
+打开项目后自动完成快层扫描（模块 / package-info / README / Dockerfile）；
+在项目树中展开目录时，为可见子节点补全备注。
+全仓库源码扫描请使用「Show Comment: Scan Sources」；也可随时「刷新项目树备注」。
 
-Line-end docs + Project-tree notes for OpenIDEA (pom / README / Java / tree.tsv / JSON.tsv).
+所需权限均为低风险本地能力：project.read、editor.read、events、storage（无网络、无进程）。
+
+Line-end documentation hints and Project-tree notes for OpenIDEA.
 """
 change-notes = """
+0.2.9
+• 修复 Javadoc / JSDoc 摘要误取 <p>、<code> 等 HTML 标签，以及 {@link} 等行内标签的问题；树备注改为展示真实说明文字
+• 增强 pom.xml 解析：支持带属性的标签与 CDATA；无 description 时依次回退 name、XML 注释、artifactId；备注同时写入 pom 文件行与模块目录
+• 新增 Dockerfile、Dockerfile.* 识别：优先读取 LABEL description（含 OCI 镜像描述），否则使用文件头 # 注释
+• 订阅 project-tree-expanded（需 OpenIDEA API 1.21）：展开项目树目录时，为直接子节点补全备注
+• 提高 Maven / Gradle 模块扫描上限，并在展开目录时优先读取同级 pom / Gradle 构建文件，避免子模块较多时漏标
+
+0.2.8
+• 接入 project-tree-expanded：展开目录即可补备注，无需等待整仓慢扫
+• 默认仅执行快层全量扫描（modules / package-info / README / tree.tsv）；全仓库源码扫描改为「Scan Sources」命令按需触发
+
 0.2.7
-• 修复 Python 文件头模块 docstring 未写入项目树备注
-• 树扫描跳过 .venv* / node_modules / site-packages 等依赖目录
-• 修复 AGENTS.md / package-info.java / .env / *.tree.tsv 变更时树备注重扫
-• 修复 *.json.tsv 变更后刷新已打开编辑器的行末注释
-• Reload External / Status / decoration set 清理；图标与中英概述 / 新功能文案
+• 修复 Python 文件头模块 docstring 未写入项目树备注的问题
+• 树扫描跳过 .venv*、node_modules、site-packages 等依赖目录
+• 修复 AGENTS.md、package-info.java、.env*、*.tree.tsv 变更后的树备注重扫
+• 修复 *.json.tsv 变更后已打开编辑器的行末注释未刷新的问题
+• 完善 Reload External / Status / decoration set 清理逻辑，并补充图标与中英文案
 
 0.2.6
 • 首个公开发布：行末文档注释、项目树备注、外部 *.tree.tsv / *.json.tsv
@@ -33,9 +48,10 @@ license = "Apache-2.0"
 categories = ["tools"]
 icon = "icons/icon.svg"
 icon-dark = "icons/icon_dark.svg"
-engines.openidea = "^1.7"
+# project-tree-expanded requires plugin API 1.21 (OpenIDEA ≥ nightly that merged #8267).
+engines.openidea = "^1.21"
 wasm = "dist/plugin.wasm"
-activation = ["on-schedule:60", "on-event:file-opened", "on-event:file-saved", "on-event:editor-focused", "on-command:*"]
+activation = ["on-schedule:60", "on-event:file-opened", "on-event:file-saved", "on-event:editor-focused", "on-event:project-tree-expanded", "on-command:*"]
 
 [capabilities]
 required = ["project.read", "editor.read", "events", "storage"]
@@ -62,12 +78,17 @@ category = "Show Comment"
 
 [[contributes.commands]]
 id = "refresh-tree"
-title = "Show Comment: Refresh Project Tree Notes"
+title = "Show Comment: Refresh Tree Notes"
+category = "Show Comment"
+
+[[contributes.commands]]
+id = "scan-sources"
+title = "Show Comment: Scan Sources"
 category = "Show Comment"
 
 [[contributes.commands]]
 id = "reload-external"
-title = "Show Comment: Reload External Comment"
+title = "Show Comment: Reload External"
 category = "Show Comment"
 
 [[contributes.commands]]
@@ -82,5 +103,5 @@ category = "Show Comment"
 
 [[contributes.commands]]
 id = "set-max"
-title = "Show Comment: Set Summary Max Length"
+title = "Show Comment: Set Max Length"
 category = "Show Comment"

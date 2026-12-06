@@ -97,7 +97,7 @@ checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
 [[package]]
 name = "openidea-plugin"
 version = "0.1.0"
-source = "git+https://github.com/l0ng-ai/openidea?tag=v0.1.55#ba880dac06a921162ae71c0f402c3655096bb1c2"
+source = "git+https://github.com/l0ng-ai/openidea?tag=v0.1.58-nightly.20261205#593875bef54aceaba59fc7faf08339df27f1d256"
 dependencies = [
  "serde",
  "serde_json",
@@ -106,9 +106,10 @@ dependencies = [
 
 [[package]]
 name = "openidea-plugin-nikohxx-show-comment"
-version = "0.2.8"
+version = "0.2.9"
 dependencies = [
  "openidea-plugin",
+ "serde_json",
 ]
 
 [[package]]
