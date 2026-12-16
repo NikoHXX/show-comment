@@ -8,6 +8,9 @@
 - Recognize IDEA/generator Javadoc that only has `@Description:` / `@desc` (incl. fullwidth `：`) when there is no plain prose line.
 - After IDE restart, re-snapshot restored expanded Project-tree folders (1.5s / 4s / 10s) so notes are applied once the tree model finishes loading.
 - Large expand snapshots are queued and drained in batches (no longer drop folders beyond 48); per-folder child cap raised and source-extension globs used so busy packages are not under-annotated.
+- Expand annotation: path-aware globs (Java packages → one `*.java` walk), skip pom/README probes under `src/…`, dedupe restore re-snapshots so already-noted dirs are not re-read.
+- Expand notes renew host fuel via `begin_task`, write absolute paths (relative keys never showed in Project view), and re-queue folders interrupted mid-batch.
+- Expand child discovery: detect `src/…` packages without a leading slash, match direct children by path prefix, fall back to `{rel}/**/*.{ext}` when single-segment globs miss.
 
 ## 0.2.9
 

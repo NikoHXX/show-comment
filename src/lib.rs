@@ -14,7 +14,7 @@ use openidea_plugin::{
     Context, DocumentChanged, Error, Event, EventKind, Invocation, NotificationLevel, Plugin, Project,
     StatusItem, SubscriptionOptions, register_plugin,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use tree::ScanProgress;
 
 /// Soft step budgets. Scans run under `begin_task` so each `report` renews
@@ -31,9 +31,8 @@ const STATUS_ID: &str = "show-comment";
 /// further expand event fires because the key set did not change. Retrying the
 /// subscription forces another snapshot once the tree has caught up.
 const EXPAND_RESNAPSHOT_TIMERS: &[(&str, u32)] = &[
-    ("show-comment-expand-1", 1_500),
-    ("show-comment-expand-2", 4_000),
-    ("show-comment-expand-3", 10_000),
+    ("show-comment-expand-1", 2_000),
+    ("show-comment-expand-2", 8_000),
 ];
 
 #[derive(Default)]
@@ -42,6 +41,10 @@ pub struct ShowComment {
     /// Absolute dirs from `project-tree-expanded` waiting to be annotated.
     /// Large restore snapshots are drained in batches so nothing is dropped.
     pending_expand: Vec<String>,
+    /// Dedup keys for `pending_expand` (lowercase).
+    pending_expand_keys: HashSet<String>,
+    /// Dirs already annotated this session — skip re-work when restore re-snapshots.
+    expand_done: HashSet<String>,
 }
 
 impl ShowComment {
@@ -71,6 +74,7 @@ impl ShowComment {
         };
         if force {
             self.roots.insert(key.clone(), ScanProgress::default());
+            self.clear_expand_state();
         }
         let progress = self.roots.entry(key).or_default();
         if !force && progress.is_complete() {
@@ -94,6 +98,7 @@ impl ShowComment {
         };
         if force {
             self.roots.insert(key.clone(), ScanProgress::default());
+            self.clear_expand_state();
         }
         let progress = self.roots.entry(key).or_default();
         let n = tree::drain_steps(project, progress, 500);
@@ -143,15 +148,21 @@ impl ShowComment {
                 continue;
             }
             let key = n.to_ascii_lowercase();
-            if self
-                .pending_expand
-                .iter()
-                .any(|d| d.to_ascii_lowercase() == key)
-            {
+            if self.expand_done.contains(&key) || self.pending_expand_keys.contains(&key) {
                 continue;
             }
+            self.pending_expand_keys.insert(key);
             self.pending_expand.push(n);
         }
+    }
+
+    fn requeue_expand_dir(&mut self, dir: String) {
+        let key = dir.to_ascii_lowercase();
+        if self.pending_expand_keys.contains(&key) {
+            return;
+        }
+        self.pending_expand_keys.insert(key);
+        self.pending_expand.push(dir);
     }
 
     /// Annotate a bounded batch from the expand queue (fuel-safe).
@@ -161,17 +172,21 @@ impl ShowComment {
         }
         let take = self.pending_expand.len().min(tree::EXPAND_DIR_BATCH);
         let batch: Vec<String> = self.pending_expand.drain(..take).collect();
+        for dir in &batch {
+            self.pending_expand_keys
+                .remove(&dir.to_ascii_lowercase());
+        }
         let mut updated = 0u32;
         // Group by project root — a snapshot can span multiple projects.
         let mut by_root: HashMap<String, Vec<String>> = HashMap::new();
         for dir in batch {
             let Some(p) = project_of(&dir) else {
                 // Re-queue — project may not be ready yet after restart.
-                self.pending_expand.push(dir);
+                self.requeue_expand_dir(dir);
                 continue;
             };
             let Ok(root) = p.root() else {
-                self.pending_expand.push(dir);
+                self.requeue_expand_dir(dir);
                 continue;
             };
             by_root.entry(root).or_default().push(dir);
@@ -183,15 +198,38 @@ impl ShowComment {
                         .find(|p| p.root().ok().as_deref() == Some(root.as_str()))
                 })
             }) else {
-                self.pending_expand.extend(dirs);
+                for dir in dirs {
+                    self.requeue_expand_dir(dir);
+                }
                 continue;
             };
-            updated += tree::annotate_expanded_dirs(&p, &dirs);
+            let (n, finished) = tree::annotate_expanded_dirs(&p, &dirs);
+            updated += n;
+            let finished_keys: HashSet<String> = finished
+                .iter()
+                .map(|d| d.to_ascii_lowercase())
+                .collect();
+            for dir in &finished {
+                self.expand_done.insert(dir.to_ascii_lowercase());
+            }
+            // Re-queue dirs not finished (fuel / cancel mid-batch).
+            for dir in dirs {
+                if !finished_keys.contains(&dir.to_ascii_lowercase()) {
+                    self.expand_done.remove(&dir.to_ascii_lowercase());
+                    self.requeue_expand_dir(dir);
+                }
+            }
         }
         if !self.pending_expand.is_empty() {
             schedule_expand_drain();
         }
         updated
+    }
+
+    fn clear_expand_state(&mut self) {
+        self.pending_expand.clear();
+        self.pending_expand_keys.clear();
+        self.expand_done.clear();
     }
 
     fn tick_all_projects(&mut self, budget_ms: u64) -> u32 {

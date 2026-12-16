@@ -298,23 +298,46 @@ const EXPAND_FIND_LIMIT: u32 = 256;
 
 /// Annotate expanded Project-tree folders and their direct children.
 ///
-/// No `begin_task` (avoids the bottom progress bar). Processes every path in
-/// `dirs` — callers should pass a bounded batch from a queue.
-pub fn annotate_expanded_dirs(project: &Project, dirs: &[String]) -> u32 {
+/// Uses a short `begin_task` so host CPU fuel renews (silent expand used to stop
+/// mid-folder once fuel ran out — only later-opened files got notes via paint).
+/// Callers should pass a bounded batch from a queue.
+///
+/// Returns `(notes_written, dirs_finished)`. Unfinished dirs should be retried.
+pub fn annotate_expanded_dirs(project: &Project, dirs: &[String]) -> (u32, Vec<String>) {
     if dirs.is_empty() {
-        return 0;
+        return (0, Vec::new());
     }
     let Ok(root) = project.root() else {
-        return 0;
+        return (0, Vec::new());
     };
+    let task = host::begin_task("Show Comment: expand notes", true);
     let mut updated = 0u32;
-    for dir in dirs {
+    let mut finished = Vec::new();
+    for (i, dir) in dirs.iter().enumerate() {
+        if task.is_cancelled() {
+            break;
+        }
+        task.report(
+            i as u32,
+            Some(dirs.len() as u32),
+            Some("Show Comment: expand notes"),
+        );
         if !is_under_root(dir, &root) {
+            finished.push(dir.clone());
             continue;
         }
-        updated += annotate_dir_children_quiet(project, dir, &root);
+        match annotate_dir_children_quiet(project, dir, &root, &task) {
+            Ok(n) => {
+                updated += n;
+                finished.push(dir.clone());
+            }
+            Err(()) => {
+                // Fuel / host error — caller should re-queue this dir.
+                break;
+            }
+        }
     }
-    updated
+    (updated, finished)
 }
 
 fn is_under_root(path: &str, root: &str) -> bool {
@@ -353,104 +376,269 @@ fn project_relative(root: &str, abs: &str) -> Option<String> {
     Some(abs_trim[start..].to_string())
 }
 
-fn annotate_dir_children_quiet(project: &Project, abs_dir: &str, root: &str) -> u32 {
+fn annotate_dir_children_quiet(
+    project: &Project,
+    abs_dir: &str,
+    root: &str,
+    task: &openidea_plugin::host::Task,
+) -> Result<u32, ()> {
     let mut updated = 0u32;
-    let dir = abs_dir.trim_end_matches(['/', '\\']).replace('\\', "/");
+    let dir = ipc_normalize(abs_dir).trim_end_matches('/').to_string();
     let rel = project_relative(root, &dir).unwrap_or_default();
+    let source_pkg = looks_like_source_package(&rel);
 
-    // Prefer project-relative paths — more reliable than joining host abs paths.
+    // Prefer project-relative reads — more reliable than joining host abs paths.
     let pkg_rel = if rel.is_empty() {
         "package-info.java".into()
     } else {
         format!("{rel}/package-info.java")
     };
-    if let Ok(text) = project.read_file(&pkg_rel) {
-        if text.len() <= 64 * 1024 {
+    match project.read_file(&pkg_rel) {
+        Ok(text) if text.len() <= 64 * 1024 => {
             if let Some(doc) = package_info_doc(&text) {
                 if set_note(&dir, &doc) {
                     updated += 1;
                 }
             }
         }
+        Ok(_) => {}
+        Err(e) if is_fuel_error(&e) => return Err(()),
+        Err(_) => {}
     }
 
-    // Prefer Maven/Gradle module notes over README when expanding.
-    if updated == 0 {
-        updated += annotate_build_file_in_dir(project, &dir, &rel, "pom.xml", pom_description);
-    }
-    if updated == 0 {
-        updated += annotate_build_file_in_dir(project, &dir, &rel, "build.gradle", gradle_description);
-    }
-    if updated == 0 {
-        updated += annotate_build_file_in_dir(project, &dir, &rel, "build.gradle.kts", gradle_description);
-    }
+    // Module-root probes only — nested `src/.../controller` almost never has pom/README.
+    if !source_pkg {
+        if updated == 0 {
+            updated += annotate_build_file_in_dir(project, &dir, &rel, "pom.xml", pom_description);
+        }
+        if updated == 0 {
+            updated += annotate_build_file_in_dir(project, &dir, &rel, "build.gradle", gradle_description);
+        }
+        if updated == 0 {
+            updated += annotate_build_file_in_dir(project, &dir, &rel, "build.gradle.kts", gradle_description);
+        }
 
-    let readme_rel = if rel.is_empty() {
-        "README.md".into()
-    } else {
-        format!("{rel}/README.md")
-    };
-    if let Ok(text) = project.read_file(&readme_rel) {
-        if text.len() <= 64 * 1024 {
-            if let Some(doc) = docs::file_top_doc(&text, docs::LangFamily::Markdown) {
-                let _ = set_note(&format!("{dir}/README.md"), &doc);
-                if updated == 0 && set_note(&dir, &doc) {
-                    updated += 1;
+        let readme_rel = if rel.is_empty() {
+            "README.md".into()
+        } else {
+            format!("{rel}/README.md")
+        };
+        match project.read_file(&readme_rel) {
+            Ok(text) if text.len() <= 64 * 1024 => {
+                if let Some(doc) = docs::file_top_doc(&text, docs::LangFamily::Markdown) {
+                    let _ = set_note(&format!("{dir}/README.md"), &doc);
+                    if updated == 0 && set_note(&dir, &doc) {
+                        updated += 1;
+                    }
                 }
             }
+            Ok(_) => {}
+            Err(e) if is_fuel_error(&e) => return Err(()),
+            Err(_) => {}
         }
     }
 
-    // Source-extension globs (not bare `*`) so the find budget isn't spent on
-    // unrelated siblings when a package has many files.
-    let dir_n = normalize(&dir);
+    let batch = collect_expand_children(project, &dir, &rel, source_pkg)?;
+    if batch.is_empty() && source_pkg {
+        host::log(
+            openidea_plugin::LogLevel::Info,
+            &format!("show-comment: expand {dir}: no direct source children (rel={rel:?})"),
+        );
+    }
+    for (i, path) in batch.iter().enumerate() {
+        if task.is_cancelled() {
+            return Err(());
+        }
+        task.report(
+            i as u32,
+            Some(batch.len() as u32),
+            Some("Show Comment: expand notes"),
+        );
+        match annotate_one_source_result(project, path) {
+            Ok(n) => updated += n,
+            Err(()) => return Err(()),
+        }
+    }
+    Ok(updated)
+}
+
+/// Direct children of an expanded folder that may carry tree notes.
+///
+/// `find_files` returns absolute IPC paths — keep them as-is for `set_file_note`
+/// (Project view keys are those same strings). Prefer `{rel}/*.{ext}`, then a
+/// recursive glob filtered to direct children (some indexes miss single-segment `*`).
+fn collect_expand_children(
+    project: &Project,
+    abs_dir: &str,
+    rel: &str,
+    source_pkg: bool,
+) -> Result<Vec<String>, ()> {
     let mut batch = Vec::new();
     let mut seen = std::collections::HashSet::new();
-    for glob in expand_child_globs(&rel) {
+    let push = |batch: &mut Vec<String>, seen: &mut std::collections::HashSet<String>, path: String| {
         if batch.len() >= EXPAND_CHILD_CAP {
-            break;
+            return;
         }
-        for path in project.find_files(&glob, EXPAND_FIND_LIMIT).unwrap_or_default() {
-            let Some(parent) = parent_dir(&path) else { continue };
-            if normalize(&parent) != dir_n {
-                continue;
+        if !is_direct_child(&path, abs_dir) {
+            return;
+        }
+        let name = path.rsplit(['/', '\\']).next().unwrap_or("");
+        if name.eq_ignore_ascii_case("package-info.java")
+            || name.eq_ignore_ascii_case("readme.md")
+            || name.eq_ignore_ascii_case("agents.md")
+            || name.eq_ignore_ascii_case("pom.xml")
+            || name.eq_ignore_ascii_case("build.gradle")
+            || name.eq_ignore_ascii_case("build.gradle.kts")
+        {
+            return;
+        }
+        // Host already returns absolute IPC paths; normalize drive/slashes only.
+        let abs = ipc_normalize(&path);
+        if !seen.insert(abs.to_ascii_lowercase()) {
+            return;
+        }
+        batch.push(abs);
+    };
+
+    for glob in expand_child_globs(rel) {
+        let before = batch.len();
+        let paths = match project.find_files(&glob, EXPAND_FIND_LIMIT) {
+            Ok(p) => p,
+            Err(e) if is_fuel_error(&e) => return Err(()),
+            Err(_) => Vec::new(),
+        };
+        for path in paths {
+            push(&mut batch, &mut seen, path);
+        }
+        if batch.len() > before && source_pkg {
+            return Ok(batch);
+        }
+        if batch.len() >= EXPAND_CHILD_CAP {
+            return Ok(batch);
+        }
+    }
+
+    // Recursive fallback: `{rel}/**/*.{ext}` then keep only direct children.
+    if batch.is_empty() {
+        for glob in expand_child_globs_recursive(rel) {
+            let paths = match project.find_files(&glob, EXPAND_FIND_LIMIT) {
+                Ok(p) => p,
+                Err(e) if is_fuel_error(&e) => return Err(()),
+                Err(_) => Vec::new(),
+            };
+            for path in paths {
+                push(&mut batch, &mut seen, path);
             }
-            let name = path.rsplit(['/', '\\']).next().unwrap_or("");
-            if name.eq_ignore_ascii_case("package-info.java")
-                || name.eq_ignore_ascii_case("readme.md")
-                || name.eq_ignore_ascii_case("agents.md")
-                || name.eq_ignore_ascii_case("pom.xml")
-                || name.eq_ignore_ascii_case("build.gradle")
-                || name.eq_ignore_ascii_case("build.gradle.kts")
-            {
-                continue;
-            }
-            let key = path.replace('\\', "/").to_ascii_lowercase();
-            if !seen.insert(key) {
-                continue;
-            }
-            batch.push(path);
-            if batch.len() >= EXPAND_CHILD_CAP {
+            if !batch.is_empty() {
                 break;
             }
         }
     }
-    for path in &batch {
-        updated += annotate_one_source(project, path);
+    Ok(batch)
+}
+
+fn abs_under_root(root: &str, path: &str) -> String {
+    let path_n = ipc_normalize(path);
+    if path_n.starts_with('/') || looks_windows_abs(&path_n) {
+        return path_n;
     }
-    updated
+    let root_n = ipc_normalize(root);
+    let root_n = root_n.trim_end_matches('/');
+    if path_n.is_empty() {
+        root_n.to_string()
+    } else {
+        format!("{root_n}/{}", path_n.trim_start_matches('/'))
+    }
+}
+
+/// Match host `to_ipc`: `/` separators, uppercase Windows drive letter.
+fn ipc_normalize(path: &str) -> String {
+    let s = path.replace('\\', "/");
+    if s.len() >= 2 && s.as_bytes()[1] == b':' && s.as_bytes()[0].is_ascii_alphabetic() {
+        let mut out = s.into_bytes();
+        out[0].make_ascii_uppercase();
+        String::from_utf8(out).unwrap_or_default()
+    } else {
+        s
+    }
+}
+
+/// True when `path` is a file directly inside `abs_dir` (not a nested grandchild).
+fn is_direct_child(path: &str, abs_dir: &str) -> bool {
+    let path = normalize(path);
+    let dir = normalize(abs_dir);
+    let Some(rest) = path.strip_prefix(&dir) else {
+        return false;
+    };
+    let rest = rest.trim_start_matches('/');
+    !rest.is_empty() && !rest.contains('/')
+}
+
+fn is_fuel_error(err: &openidea_plugin::Error) -> bool {
+    let s = err.to_string().to_ascii_lowercase();
+    s.contains("fuel") || s.contains("out of") || s.contains("budget")
+}
+
+fn looks_like_source_package(rel: &str) -> bool {
+    let l = rel.replace('\\', "/").to_ascii_lowercase();
+    // Root-relative paths often start with `src/…` (no leading slash).
+    l.starts_with("src/main/")
+        || l.starts_with("src/test/")
+        || l.starts_with("src/generated")
+        || l.starts_with("src/java/")
+        || l.starts_with("src/kotlin/")
+        || l.contains("/src/main/")
+        || l.contains("/src/test/")
+        || l.contains("/src/generated")
+        || l.contains("/src/java/")
+        || l.contains("/src/kotlin/")
+}
+
+fn expand_child_exts(rel: &str) -> &'static [&'static str] {
+    let lower = rel.replace('\\', "/").to_ascii_lowercase();
+    if lower.contains("/java/")
+        || lower.contains("/src/main/java")
+        || lower.contains("/src/test/java")
+        || lower.starts_with("src/main/java")
+        || lower.starts_with("src/test/java")
+    {
+        &["java"]
+    } else if lower.contains("/kotlin/")
+        || lower.contains("/src/main/kotlin")
+        || lower.starts_with("src/main/kotlin")
+    {
+        &["kt", "kts"]
+    } else if looks_like_source_package(&lower) {
+        &["java", "kt", "kts"]
+    } else if lower.contains("/src/") || lower.starts_with("src/") {
+        &["java", "kt", "kts", "go", "rs", "py", "ts", "tsx", "js", "vue", "cs"]
+    } else {
+        // Module / resources roots — keep a short list, not 14 host walks.
+        &["java", "kt", "kts", "xml", "md", "ts", "js", "py", "go", "rs"]
+    }
 }
 
 fn expand_child_globs(rel: &str) -> Vec<String> {
-    const EXTS: &[&str] = &[
-        "java", "kt", "kts", "go", "rs", "py", "ts", "tsx", "js", "jsx", "vue", "cs", "xml", "md",
-    ];
-    EXTS.iter()
+    expand_child_exts(rel)
+        .iter()
         .map(|ext| {
             if rel.is_empty() {
                 format!("*.{ext}")
             } else {
                 format!("{rel}/*.{ext}")
+            }
+        })
+        .collect()
+}
+
+fn expand_child_globs_recursive(rel: &str) -> Vec<String> {
+    expand_child_exts(rel)
+        .iter()
+        .map(|ext| {
+            if rel.is_empty() {
+                format!("**/*.{ext}")
+            } else {
+                format!("{rel}/**/*.{ext}")
             }
         })
         .collect()
@@ -771,62 +959,79 @@ fn annotate_source_paths(
 }
 
 fn annotate_one_source(project: &Project, path: &str) -> u32 {
-    let Ok(text) = project.read_file(path) else {
-        return 0;
+    annotate_one_source_result(project, path).unwrap_or(0)
+}
+
+fn annotate_one_source_result(project: &Project, path: &str) -> Result<u32, ()> {
+    let text = match project.read_file(path) {
+        Ok(t) => t,
+        Err(e) if is_fuel_error(&e) => return Err(()),
+        Err(_) => return Ok(0),
     };
     if text.len() > 256 * 1024 {
-        return 0;
+        return Ok(0);
     }
     let name = path.rsplit(['/', '\\']).next().unwrap_or("");
     if name.eq_ignore_ascii_case("readme.md") || name.eq_ignore_ascii_case("agents.md") {
-        return 0;
+        return Ok(0);
     }
+    // Tree notes must use absolute IPC paths (same keys as Project view rows).
+    let note_path = match project.root() {
+        Ok(root) => abs_under_root(&root, path),
+        Err(_) => ipc_normalize(path),
+    };
     if name.eq_ignore_ascii_case("package-info.java") {
         if let Some(doc) = package_info_doc(&text) {
-            if let Some(dir) = parent_dir(path) {
+            if let Some(dir) = parent_dir(&note_path) {
                 if set_note(&dir, &doc) {
-                    return 1;
+                    return Ok(1);
                 }
             }
         }
-        return 0;
+        return Ok(0);
     }
     if name.eq_ignore_ascii_case("pom.xml") {
-        let Some(doc) = pom_description(&text) else { return 0 };
+        let Some(doc) = pom_description(&text) else {
+            return Ok(0);
+        };
         let mut n = 0u32;
-        if set_note(path, &doc) {
+        if set_note(&note_path, &doc) {
             n += 1;
         }
-        if parent_dir(path).is_some_and(|dir| set_note(&dir, &doc)) {
+        if parent_dir(&note_path).is_some_and(|dir| set_note(&dir, &doc)) {
             n += 1;
         }
-        return n;
+        return Ok(n);
     }
     if name.eq_ignore_ascii_case("build.gradle") || name.eq_ignore_ascii_case("build.gradle.kts") {
-        let Some(doc) = gradle_description(&text) else { return 0 };
+        let Some(doc) = gradle_description(&text) else {
+            return Ok(0);
+        };
         let mut n = 0u32;
-        if set_note(path, &doc) {
+        if set_note(&note_path, &doc) {
             n += 1;
         }
-        if parent_dir(path).is_some_and(|dir| set_note(&dir, &doc)) {
+        if parent_dir(&note_path).is_some_and(|dir| set_note(&dir, &doc)) {
             n += 1;
         }
-        return n;
+        return Ok(n);
     }
     if is_dockerfile_name(name) {
-        let Some(doc) = dockerfile_description(&text) else { return 0 };
-        return if set_note(path, &doc) { 1 } else { 0 };
+        let Some(doc) = dockerfile_description(&text) else {
+            return Ok(0);
+        };
+        return Ok(if set_note(&note_path, &doc) { 1 } else { 0 });
     }
     let family = docs::lang_family("", path);
     if family == docs::LangFamily::Unknown {
-        return 0;
+        return Ok(0);
     }
     if let Some(doc) = docs::file_top_doc(&text, family) {
-        if set_note(path, &doc) {
-            return 1;
+        if set_note(&note_path, &doc) {
+            return Ok(1);
         }
     }
-    0
+    Ok(0)
 }
 
 fn package_info_doc(text: &str) -> Option<String> {
@@ -1077,6 +1282,53 @@ pub fn gradle_description(text: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn source_package_detects_root_relative_src() {
+        assert!(looks_like_source_package(
+            "src/main/java/com/ahxlo/flow/listen/ai"
+        ));
+        assert!(looks_like_source_package(
+            "modules/flow/src/main/java/com/ahxlo/flow/listen/ai"
+        ));
+        assert!(!looks_like_source_package("doc"));
+        assert!(!looks_like_source_package("scripts"));
+    }
+
+    #[test]
+    fn direct_child_matches_same_folder_only() {
+        let dir = "D:/proj/src/main/java/com/ahxlo/flow/listen/ai";
+        assert!(is_direct_child(
+            "D:/proj/src/main/java/com/ahxlo/flow/listen/ai/FlowAiAsyncJob.java",
+            dir
+        ));
+        assert!(is_direct_child(
+            r"d:\proj\src\main\java\com\ahxlo\flow\listen\ai\FlowAiAsyncJob.java",
+            dir
+        ));
+        assert!(!is_direct_child(
+            "D:/proj/src/main/java/com/ahxlo/flow/listen/ai/sub/Other.java",
+            dir
+        ));
+        assert!(!is_direct_child(
+            "D:/proj/src/main/java/com/ahxlo/flow/listen/Other.java",
+            dir
+        ));
+    }
+
+    #[test]
+    fn ipc_normalize_uppercases_drive() {
+        assert_eq!(ipc_normalize(r"d:\a\b"), "D:/a/b");
+        assert_eq!(ipc_normalize("D:/a/b"), "D:/a/b");
+    }
+
+    #[test]
+    fn expand_globs_prefer_java_under_src_main_java() {
+        let g = expand_child_globs("src/main/java/com/ahxlo/flow/listen/ai");
+        assert_eq!(g, vec!["src/main/java/com/ahxlo/flow/listen/ai/*.java"]);
+        let r = expand_child_globs_recursive("src/main/java/com/ahxlo/flow/listen/ai");
+        assert_eq!(r, vec!["src/main/java/com/ahxlo/flow/listen/ai/**/*.java"]);
+    }
 
     #[test]
     fn reads_simple_pom_description() {
