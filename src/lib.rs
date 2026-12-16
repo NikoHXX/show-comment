@@ -24,9 +24,24 @@ const BUDGET_EVENT_MS: u64 = 800;
 const BUDGET_COMMAND_MS: u64 = 5000;
 const STATUS_ID: &str = "show-comment";
 
+/// Re-subscribe delays after activate. Session restore puts expanded *keys* back
+/// immediately, but Project-view model nodes (and thus absolute paths for
+/// `project-tree-expanded`) often appear only after directory listings finish —
+/// the host's one-shot snapshot on subscribe is then empty/incomplete, and no
+/// further expand event fires because the key set did not change. Retrying the
+/// subscription forces another snapshot once the tree has caught up.
+const EXPAND_RESNAPSHOT_TIMERS: &[(&str, u32)] = &[
+    ("show-comment-expand-1", 1_500),
+    ("show-comment-expand-2", 4_000),
+    ("show-comment-expand-3", 10_000),
+];
+
 #[derive(Default)]
 pub struct ShowComment {
     roots: HashMap<String, ScanProgress>,
+    /// Absolute dirs from `project-tree-expanded` waiting to be annotated.
+    /// Large restore snapshots are drained in batches so nothing is dropped.
+    pending_expand: Vec<String>,
 }
 
 impl ShowComment {
@@ -103,7 +118,7 @@ impl ShowComment {
     /// `project-tree-expanded` (API 1.21): JSON array of absolute directory paths
     /// whose Project-view children just became visible (or a snapshot of already
     /// expanded folders when the plugin first subscribes).
-    fn on_project_tree_expanded(&mut self, data: &str, tree_enabled: bool, ctx: &Invocation) {
+    fn on_project_tree_expanded(&mut self, data: &str, tree_enabled: bool, _ctx: &Invocation) {
         if !tree_enabled {
             return;
         }
@@ -117,19 +132,66 @@ impl ShowComment {
         if dirs.is_empty() {
             return;
         }
-        let project = dirs
-            .first()
-            .and_then(|d| project_of(d))
-            .or_else(|| ctx.project());
-        let Some(p) = project else {
-            host::log(
-                openidea_plugin::LogLevel::Warn,
-                "show-comment: project-tree-expanded with no matching project",
-            );
-            return;
-        };
-        // Silent (no begin_task) so expand doesn't flash the bottom progress bar.
-        let _ = tree::annotate_expanded_dirs(&p, &dirs);
+        self.enqueue_expand_dirs(&dirs);
+        self.drain_pending_expand();
+    }
+
+    fn enqueue_expand_dirs(&mut self, dirs: &[String]) {
+        for dir in dirs {
+            let n = dir.trim_end_matches(['/', '\\']).replace('\\', "/");
+            if n.is_empty() {
+                continue;
+            }
+            let key = n.to_ascii_lowercase();
+            if self
+                .pending_expand
+                .iter()
+                .any(|d| d.to_ascii_lowercase() == key)
+            {
+                continue;
+            }
+            self.pending_expand.push(n);
+        }
+    }
+
+    /// Annotate a bounded batch from the expand queue (fuel-safe).
+    fn drain_pending_expand(&mut self) -> u32 {
+        if self.pending_expand.is_empty() {
+            return 0;
+        }
+        let take = self.pending_expand.len().min(tree::EXPAND_DIR_BATCH);
+        let batch: Vec<String> = self.pending_expand.drain(..take).collect();
+        let mut updated = 0u32;
+        // Group by project root — a snapshot can span multiple projects.
+        let mut by_root: HashMap<String, Vec<String>> = HashMap::new();
+        for dir in batch {
+            let Some(p) = project_of(&dir) else {
+                // Re-queue — project may not be ready yet after restart.
+                self.pending_expand.push(dir);
+                continue;
+            };
+            let Ok(root) = p.root() else {
+                self.pending_expand.push(dir);
+                continue;
+            };
+            by_root.entry(root).or_default().push(dir);
+        }
+        for (root, dirs) in by_root {
+            let Some(p) = project_of(&root).or_else(|| {
+                host::projects().ok().and_then(|ps| {
+                    ps.into_iter()
+                        .find(|p| p.root().ok().as_deref() == Some(root.as_str()))
+                })
+            }) else {
+                self.pending_expand.extend(dirs);
+                continue;
+            };
+            updated += tree::annotate_expanded_dirs(&p, &dirs);
+        }
+        if !self.pending_expand.is_empty() {
+            schedule_expand_drain();
+        }
+        updated
     }
 
     fn tick_all_projects(&mut self, budget_ms: u64) -> u32 {
@@ -267,6 +329,7 @@ impl Plugin for ShowComment {
         // API 1.21: payload is Event::Other { kind: "project-tree-expanded", data: JSON string[] }.
         // Host also delivers currently expanded folders once on subscribe.
         let _ = host::subscribe(EventKind::ProjectTreeExpanded);
+        schedule_expand_resnapshots();
         let _ = host::subscribe_paths_with_options(
             "document-changed",
             &SubscriptionOptions::new([
@@ -504,6 +567,8 @@ impl Plugin for ShowComment {
                                 }
                             }
                         }
+                        // Continue expand backlog from large restore snapshots.
+                        self.drain_pending_expand();
                         self.refresh_status();
                     }
                 }
@@ -542,10 +607,44 @@ impl Plugin for ShowComment {
                 Event::Other { kind, data } if kind == "project-tree-expanded" => {
                     self.on_project_tree_expanded(data, cfg.tree_enabled, ctx);
                 }
+                Event::Timer(id) if is_expand_resnapshot_timer(id) => {
+                    if cfg.tree_enabled {
+                        resnapshot_expanded_dirs();
+                        self.drain_pending_expand();
+                    }
+                }
+                Event::Timer(id) if id == EXPAND_DRAIN_TIMER => {
+                    if cfg.tree_enabled {
+                        self.drain_pending_expand();
+                    }
+                }
                 _ => {}
             }
         }
     }
+}
+
+const EXPAND_DRAIN_TIMER: &str = "show-comment-expand-drain";
+
+fn schedule_expand_resnapshots() {
+    for (id, ms) in EXPAND_RESNAPSHOT_TIMERS {
+        let _ = host::schedule(id, *ms);
+    }
+}
+
+fn schedule_expand_drain() {
+    let _ = host::schedule(EXPAND_DRAIN_TIMER, 400);
+}
+
+fn is_expand_resnapshot_timer(id: &str) -> bool {
+    EXPAND_RESNAPSHOT_TIMERS.iter().any(|(timer_id, _)| *timer_id == id)
+}
+
+fn resnapshot_expanded_dirs() {
+    // Unsubscribe → subscribe makes the workbench re-read wanted kinds and post
+    // `projectViewExpanded()` again (see OpenIDEA `refreshEventKinds`).
+    host::unsubscribe(EventKind::ProjectTreeExpanded);
+    let _ = host::subscribe(EventKind::ProjectTreeExpanded);
 }
 
 fn absolute_path(change: &DocumentChanged) -> String {

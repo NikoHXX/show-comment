@@ -288,16 +288,18 @@ pub fn enable_deep_sources(project: &Project, progress: &mut ScanProgress, max_s
     drain_steps(project, progress, max_steps)
 }
 
-/// Max folders handled in one `project-tree-expanded` batch (subscribe can dump many).
-/// Keep high enough that a click + concurrent snapshot does not drop the folder just opened.
-const EXPAND_DIR_CAP: usize = 48;
-/// Max direct child files to annotate per expanded folder.
-const EXPAND_CHILD_CAP: u32 = 32;
+/// Folders to annotate per drain. Callers queue the rest so large restore
+/// snapshots are not permanently dropped (old code capped at 48 and discarded).
+pub const EXPAND_DIR_BATCH: usize = 64;
+/// Max direct child *source* files to annotate per expanded folder.
+const EXPAND_CHILD_CAP: usize = 128;
+/// `find_files` budget per source glob (must be ≥ child cap so filtering still fills it).
+const EXPAND_FIND_LIMIT: u32 = 256;
 
-/// Annotate an expanded Project-tree folder and its direct children.
+/// Annotate expanded Project-tree folders and their direct children.
 ///
-/// No `begin_task` (avoids the bottom progress bar). Prefers the most recently
-/// expanded dirs when the host dumps a large snapshot.
+/// No `begin_task` (avoids the bottom progress bar). Processes every path in
+/// `dirs` — callers should pass a bounded batch from a queue.
 pub fn annotate_expanded_dirs(project: &Project, dirs: &[String]) -> u32 {
     if dirs.is_empty() {
         return 0;
@@ -306,7 +308,7 @@ pub fn annotate_expanded_dirs(project: &Project, dirs: &[String]) -> u32 {
         return 0;
     };
     let mut updated = 0u32;
-    for dir in dirs.iter().rev().take(EXPAND_DIR_CAP) {
+    for dir in dirs {
         if !is_under_root(dir, &root) {
             continue;
         }
@@ -399,38 +401,59 @@ fn annotate_dir_children_quiet(project: &Project, abs_dir: &str, root: &str) -> 
         }
     }
 
-    let glob = if rel.is_empty() {
-        "*".to_string()
-    } else {
-        format!("{rel}/*")
-    };
-    let paths = project.find_files(&glob, EXPAND_CHILD_CAP).unwrap_or_default();
+    // Source-extension globs (not bare `*`) so the find budget isn't spent on
+    // unrelated siblings when a package has many files.
     let dir_n = normalize(&dir);
     let mut batch = Vec::new();
-    for path in paths {
-        let Some(parent) = parent_dir(&path) else { continue };
-        if normalize(&parent) != dir_n {
-            continue;
-        }
-        let name = path.rsplit(['/', '\\']).next().unwrap_or("");
-        if name.eq_ignore_ascii_case("package-info.java")
-            || name.eq_ignore_ascii_case("readme.md")
-            || name.eq_ignore_ascii_case("agents.md")
-            || name.eq_ignore_ascii_case("pom.xml")
-            || name.eq_ignore_ascii_case("build.gradle")
-            || name.eq_ignore_ascii_case("build.gradle.kts")
-        {
-            continue;
-        }
-        batch.push(path);
-        if batch.len() >= EXPAND_CHILD_CAP as usize {
+    let mut seen = std::collections::HashSet::new();
+    for glob in expand_child_globs(&rel) {
+        if batch.len() >= EXPAND_CHILD_CAP {
             break;
+        }
+        for path in project.find_files(&glob, EXPAND_FIND_LIMIT).unwrap_or_default() {
+            let Some(parent) = parent_dir(&path) else { continue };
+            if normalize(&parent) != dir_n {
+                continue;
+            }
+            let name = path.rsplit(['/', '\\']).next().unwrap_or("");
+            if name.eq_ignore_ascii_case("package-info.java")
+                || name.eq_ignore_ascii_case("readme.md")
+                || name.eq_ignore_ascii_case("agents.md")
+                || name.eq_ignore_ascii_case("pom.xml")
+                || name.eq_ignore_ascii_case("build.gradle")
+                || name.eq_ignore_ascii_case("build.gradle.kts")
+            {
+                continue;
+            }
+            let key = path.replace('\\', "/").to_ascii_lowercase();
+            if !seen.insert(key) {
+                continue;
+            }
+            batch.push(path);
+            if batch.len() >= EXPAND_CHILD_CAP {
+                break;
+            }
         }
     }
     for path in &batch {
         updated += annotate_one_source(project, path);
     }
     updated
+}
+
+fn expand_child_globs(rel: &str) -> Vec<String> {
+    const EXTS: &[&str] = &[
+        "java", "kt", "kts", "go", "rs", "py", "ts", "tsx", "js", "jsx", "vue", "cs", "xml", "md",
+    ];
+    EXTS.iter()
+        .map(|ext| {
+            if rel.is_empty() {
+                format!("*.{ext}")
+            } else {
+                format!("{rel}/*.{ext}")
+            }
+        })
+        .collect()
 }
 
 fn annotate_build_file_in_dir(
