@@ -3,10 +3,6 @@
 /// Max characters shown after the line-end prefix.
 pub const SUMMARY_MAX: usize = 80;
 
-/// Default line-end virtual-text prefix (overridable via Show Comment: Set Line-End Prefix).
-#[allow(dead_code)]
-pub const LINE_END_PREFIX: &str = " // ";
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LangFamily {
     /// Java, Kotlin, JS/TS, Go, Rust, C/C++, C#, Scala, Groovy, PHP…
@@ -220,34 +216,68 @@ pub const DOTENV_BASENAMES: &[&str] = &[
 
 /// Turn raw doc comment text into a single-line summary, or `None` if empty/useless.
 pub fn summarize_doc(raw: &str) -> Option<String> {
-    let mut out = String::new();
+    let mut prose: Option<String> = None;
+    let mut from_desc_tag: Option<String> = None;
     for line in raw.lines() {
         let t = clean_doc_prose(&strip_doc_markers(line));
         if t.is_empty() {
-            if !out.is_empty() {
-                break;
-            }
             continue;
         }
         let lower = t.to_ascii_lowercase();
-        if lower.starts_with('@')
-            || lower == "*/"
-            || lower == "-->"
-        {
-            // Skip @author / @param / @return / … and leftover markers.
+        if lower == "*/" || lower == "-->" {
             continue;
         }
-        if !out.is_empty() {
-            out.push(' ');
+        if lower.starts_with('@') {
+            // Prefer plain prose; otherwise accept description-bearing tags
+            // (`@Description:` / `@desc`, ASCII or fullwidth colon).
+            if from_desc_tag.is_none() {
+                from_desc_tag = description_tag_value(&t);
+            }
+            continue;
         }
-        out.push_str(&t);
+        // First plain prose line wins.
+        prose = Some(t);
         break;
     }
+    let out = prose.or(from_desc_tag)?;
     let out = out.trim();
     if out.is_empty() {
         return None;
     }
     Some(truncate(out, SUMMARY_MAX))
+}
+
+/// Value of a description-bearing block tag (`@Description: …` / `@desc …`).
+fn description_tag_value(line: &str) -> Option<String> {
+    let t = line.trim();
+    let rest = t.strip_prefix('@')?;
+    let (tag, value) = split_doc_tag(rest)?;
+    let tag_l = tag.to_ascii_lowercase();
+    if !matches!(tag_l.as_str(), "description" | "desc") {
+        return None;
+    }
+    let value = value.trim();
+    (!value.is_empty()).then(|| value.to_string())
+}
+
+fn split_doc_tag(rest: &str) -> Option<(&str, &str)> {
+    for sep in [':', '：'] {
+        if let Some(i) = rest.find(sep) {
+            let tag = rest[..i].trim();
+            let value = rest[i + sep.len_utf8()..].trim();
+            if !tag.is_empty() {
+                return Some((tag, value));
+            }
+        }
+    }
+    let mut parts = rest.splitn(2, char::is_whitespace);
+    let tag = parts.next()?.trim();
+    let value = parts.next()?.trim();
+    if tag.is_empty() || value.is_empty() {
+        None
+    } else {
+        Some((tag, value))
+    }
 }
 
 /// Strip HTML / Javadoc inline tags so `<p>` alone is not treated as the summary.
@@ -896,18 +926,41 @@ mod tests {
     }
 
     #[test]
-    fn summarizes_javadoc_skipping_html_p_tags() {
-        let raw = "/**\n * <p>\n * 流程业务表（关联流程业务表和流程状态等信息）服务类\n * </p>\n *\n * @author Hxx\n * @since 2024-09-13 11:39:13\n */";
+    fn summarizes_description_tag_when_no_prose() {
+        // Generator-style block with only tagged lines (no free prose).
+        let raw = "\
+/**
+ * @Description: Order detail transfer object
+ * @Author: alice
+ * @Since: 2024-01-01 00:00:00
+ */";
         assert_eq!(
             summarize_doc(raw).as_deref(),
-            Some("流程业务表（关联流程业务表和流程状态等信息）服务类")
+            Some("Order detail transfer object")
+        );
+        let fullwidth = "/**\n * @Description：订单详情 DTO\n * @Author：alice\n */";
+        assert_eq!(
+            summarize_doc(fullwidth).as_deref(),
+            Some("订单详情 DTO")
+        );
+        // Plain prose still preferred over @Description.
+        let both = "/**\n * Real summary\n * @Description: ignored tag summary\n */";
+        assert_eq!(summarize_doc(both).as_deref(), Some("Real summary"));
+    }
+
+    #[test]
+    fn summarizes_javadoc_skipping_html_p_tags() {
+        let raw = "/**\n * <p>\n * Order service for status and related rows\n * </p>\n *\n * @author alice\n * @since 2024-01-01\n */";
+        assert_eq!(
+            summarize_doc(raw).as_deref(),
+            Some("Order service for status and related rows")
         );
     }
 
     #[test]
     fn summarizes_javadoc_inline_html() {
-        let raw = "/**\n * 查询<code>FlwBusiness</code>详情\n */";
-        assert_eq!(summarize_doc(raw).as_deref(), Some("查询 FlwBusiness 详情"));
+        let raw = "/**\n * Load <code>Order</code> detail\n */";
+        assert_eq!(summarize_doc(raw).as_deref(), Some("Load Order detail"));
     }
 
     #[test]
@@ -939,19 +992,39 @@ mod tests {
 
     #[test]
     fn file_top_doc_from_class() {
-        let src = "package a;\n\n/**\n * Rocket transaction listener.\n */\npublic class Demo {}\n";
+        let src = "package a;\n\n/**\n * Sample type documentation.\n */\npublic class Demo {}\n";
         assert_eq!(
             file_top_doc(src, LangFamily::CLike).as_deref(),
-            Some("Rocket transaction listener.")
+            Some("Sample type documentation.")
         );
     }
 
     #[test]
     fn file_top_doc_skips_annotations() {
-        let src = "package a;\n\n/**\n * swagger 配置属性\n *\n * @author Lion Li\n */\n@Data\n@ConfigurationProperties(prefix = \"springdoc\")\npublic class SpringDocProperties {}\n";
+        let src = "package a;\n\n/**\n * API docs settings\n *\n * @author alice\n */\n@Data\n@ConfigurationProperties(prefix = \"app.docs\")\npublic class DocsProperties {}\n";
         assert_eq!(
             file_top_doc(src, LangFamily::CLike).as_deref(),
-            Some("swagger 配置属性")
+            Some("API docs settings")
+        );
+    }
+
+    #[test]
+    fn file_top_doc_from_description_tag_above_annotations() {
+        let src = "\
+package a;
+
+/**
+ * @Description: Order detail transfer object
+ * @Author: alice
+ * @Since: 2024-01-01 00:00:00
+ */
+@Data
+@EqualsAndHashCode(callSuper = true)
+public class OrderDetailBo {}
+";
+        assert_eq!(
+            file_top_doc(src, LangFamily::CLike).as_deref(),
+            Some("Order detail transfer object")
         );
     }
 
@@ -1019,15 +1092,15 @@ export interface Props {
 
     #[test]
     fn python_module_docstring_at_file_top() {
-        let src = "\"\"\"本地模型 Hub 配置。\n\n强制约定：仅 ModelScope。\n\"\"\"\n\nfrom __future__ import annotations\n";
+        let src = "\"\"\"Module configuration.\n\nNotes for maintainers.\n\"\"\"\n\nfrom __future__ import annotations\n";
         assert_eq!(
             file_top_doc(src, LangFamily::Python).as_deref(),
-            Some("本地模型 Hub 配置。")
+            Some("Module configuration.")
         );
-        let one = "\"\"\"压制 uvicorn access 噪音。\"\"\"\n\nimport logging\n";
+        let one = "\"\"\"Quiet access logs.\"\"\"\n\nimport logging\n";
         assert_eq!(
             file_top_doc(one, LangFamily::Python).as_deref(),
-            Some("压制 uvicorn access 噪音。")
+            Some("Quiet access logs.")
         );
     }
 

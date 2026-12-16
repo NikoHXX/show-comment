@@ -1,6 +1,6 @@
 id = "nikohxx.show-comment"
 name = "Show Comment"
-version = "0.2.9"
+version = "0.3.0"
 description = """
 在编辑器行末显示文档注释，并在项目树节点旁显示备注。
 
@@ -21,6 +21,12 @@ description = """
 Line-end documentation hints and Project-tree notes for OpenIDEA.
 """
 change-notes = """
+0.3.0
+• 修复行末注释串文：仅解析调用点 foo(；跳过 Javadoc/注释行，避免把 <p> 当成符号 p 去全库匹配并贴上无关文档
+• 去掉跨文件解析的 ±5 行滑动与整文件 name(/name  子串扫描，避免短名误贴无关注释
+• 识别仅含 @Description: / @desc 的 IDEA/生成器风格 Javadoc（支持全角冒号）
+• 继承 0.2.9：树备注 HTML/{@link} 剥离、pom/Dockerfile 增强、project-tree-expanded 展开补备注
+
 0.2.9
 • 修复 Javadoc / JSDoc 摘要误取 <p>、<code> 等 HTML 标签，以及 {@link} 等行内标签的问题；树备注改为展示真实说明文字
 • 增强 pom.xml 解析：支持带属性的标签与 CDATA；无 description 时依次回退 name、XML 注释、artifactId；备注同时写入 pom 文件行与模块目录

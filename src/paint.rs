@@ -3,7 +3,7 @@
 use crate::config::Config;
 use crate::docs::{self, LangFamily};
 use crate::ext;
-use crate::index::{build_local_index, line_identifiers, lookup_local};
+use crate::index::{build_local_index, line_identifiers};
 use crate::tree;
 use openidea_plugin::host;
 use openidea_plugin::{Decoration, Position, Project, Range};
@@ -89,7 +89,7 @@ pub fn refresh_file(
         let Some(summary) = resolve_line_doc(line, &local, project, &mut remote_cache) else {
             continue;
         };
-        let summary = truncate_summary(&summary, cfg.summary_max);
+        let summary = truncate_note(&summary, cfg.summary_max);
         if docs::line_already_has_comment(line, &summary) {
             continue;
         }
@@ -129,7 +129,7 @@ fn refresh_json(
 
     let mut items = Vec::new();
     for (line_no, note) in ext::json_line_notes(text, &keys) {
-        let summary = truncate_summary(&note, cfg.summary_max);
+        let summary = truncate_note(&note, cfg.summary_max);
         let line = text.lines().nth(line_no).unwrap_or("");
         if docs::line_already_has_comment(line, &summary) {
             continue;
@@ -163,10 +163,6 @@ fn truncate_note(s: &str, max: usize) -> String {
     flat.to_string()
 }
 
-fn truncate_summary(s: &str, max: usize) -> String {
-    truncate_note(s, max)
-}
-
 fn resolve_line_doc(
     line: &str,
     local: &HashMap<String, String>,
@@ -174,8 +170,8 @@ fn resolve_line_doc(
     remote_cache: &mut HashMap<String, Option<String>>,
 ) -> Option<String> {
     for name in line_identifiers(line) {
-        if let Some(doc) = lookup_local(local, &name) {
-            return Some(doc.to_string());
+        if let Some(doc) = local.get(&name) {
+            return Some(doc.clone());
         }
         if let Some(p) = project {
             if let Some(cached) = remote_cache.get(&name) {
@@ -209,35 +205,10 @@ fn resolve_via_symbols(project: &Project, name: &str) -> Option<String> {
         let family = docs::lang_family("", path);
         let lines: Vec<&str> = text.lines().collect();
         let line = sym.location.range.start.line as usize;
+        // Only the symbol's own line — no nearby-line walk / whole-file substring scan
+        // (those heuristics mixed unrelated docs for short names like `p`).
         if line < lines.len() {
             if let Some(doc) = docs::doc_above(&lines, line, family) {
-                return Some(doc);
-            }
-            for delta in 0..=5 {
-                let l = line + delta;
-                if l >= lines.len() {
-                    break;
-                }
-                if let Some(doc) = docs::doc_above(&lines, l, family) {
-                    return Some(doc);
-                }
-            }
-        }
-        // Fallback: scan file for a declaration of `name(` / `name ` with a doc above.
-        if let Some(doc) = scan_file_for_named_doc(&lines, name, family) {
-            return Some(doc);
-        }
-    }
-    None
-}
-
-fn scan_file_for_named_doc(lines: &[&str], name: &str, family: LangFamily) -> Option<String> {
-    let needle_paren = format!("{name}(");
-    let needle_space = format!("{name} ");
-    for (i, line) in lines.iter().enumerate() {
-        let t = line.trim();
-        if t.contains(&needle_paren) || t.contains(&needle_space) {
-            if let Some(doc) = docs::doc_above(lines, i, family) {
                 return Some(doc);
             }
         }
@@ -268,6 +239,60 @@ mod tests {
             items.iter().any(|d| d.after.as_deref() == Some(" // Greets user.")),
             "{items:?}"
         );
+    }
+
+    #[test]
+    fn does_not_paint_javadoc_html_as_call_site() {
+        let host = MockHost::install().with_capabilities(&["project.read", "editor.read"]);
+        // Regression: bare `<p>` used to resolve as symbol `p` and steal that method's doc.
+        let src = "\
+/**
+ * Class summary.
+ *
+ * <p>
+ * body
+ * </p>
+ */
+class Demo {
+  /** Preset voice. */
+  void p() {}
+  void main() { p(); }
+}
+";
+        host.open_editor("/project/Demo.java", "java", src, &[]);
+        let cfg = Config::default();
+        refresh_file("/project/Demo.java", src, "java", None, &cfg).unwrap();
+        let decos = host.decorations();
+        let items = decos
+            .get(&("show-comment".into(), "/project/Demo.java".into()))
+            .expect("set");
+
+        let lines: Vec<&str> = src.lines().collect();
+        let html_lines: Vec<u32> = lines
+            .iter()
+            .enumerate()
+            .filter(|(_, line)| {
+                let t = line.trim();
+                t == "* <p>" || t == "* </p>"
+            })
+            .map(|(i, _)| i as u32)
+            .collect();
+        assert_eq!(html_lines.len(), 2, "fixture must contain <p> and </p> lines");
+
+        assert!(
+            items
+                .iter()
+                .any(|d| d.after.as_deref() == Some(" // Preset voice.")),
+            "call site p() should still paint: {items:?}"
+        );
+        for d in items {
+            assert!(
+                !html_lines.contains(&d.range.start.line),
+                "Javadoc HTML line must not get a line-end note: line={} after={:?}",
+                d.range.start.line,
+                d.after
+            );
+        }
     }
 
     #[test]

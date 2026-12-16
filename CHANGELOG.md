@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.3.0
+
+### Fixed
+- Line-end notes only resolve call sites (`foo(`); skip Javadoc/comment lines so HTML tags like `<p>` are not mistaken for symbol `p` and mixed with unrelated docs.
+- Drop remote-doc heuristics that walked ±5 lines or substring-scanned the whole file for `name(` / `name ` — both could attach the wrong comment.
+- Recognize IDEA/generator Javadoc that only has `@Description:` / `@desc` (incl. fullwidth `：`) when there is no plain prose line.
+
 ## 0.2.9
 
 ### Fixed

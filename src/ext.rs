@@ -173,15 +173,6 @@ fn join_base(base: &str, key: &str) -> String {
     format!("{}/{}", base.trim_end_matches(['/', '\\']).replace('\\', "/"), key.trim_start_matches('/'))
 }
 
-/// Resolve a tree.tsv entry to an absolute path under `tsv_dir` (legacy exact helper).
-#[allow(dead_code)]
-pub fn resolve_tree_target(tsv_dir: &str, key: &str) -> String {
-    let key = key.trim();
-    let key = key.strip_prefix("./").or_else(|| key.strip_prefix(".\\")).unwrap_or(key);
-    let key = key.replace('\\', "/");
-    join_base(tsv_dir, &key)
-}
-
 fn looks_abs(path: &str) -> bool {
     path.starts_with('/')
         || (path.len() >= 3
@@ -269,12 +260,6 @@ mod tests {
         let notes = json_line_notes(json, &keys);
         assert_eq!(notes.len(), 2);
         assert_eq!(notes[0].1, "用户名");
-    }
-
-    #[test]
-    fn resolve_relative() {
-        let p = resolve_tree_target("D:/proj/doc", "script");
-        assert!(p.ends_with("/script"));
     }
 
     #[test]

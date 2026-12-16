@@ -869,7 +869,7 @@ pub fn pom_description(text: &str) -> Option<String> {
         .or_else(|| extract_xml_tag(head, "artifactId"))
 }
 
-/// First short `<!-- … -->` in the POM as a last-resort note (RuoYi-style section comments).
+/// First short `<!-- … -->` in the POM as a last-resort note (section comments).
 fn pom_xml_comment_note(text: &str) -> Option<String> {
     let mut rest = text;
     while let Some(start) = rest.find("<!--") {
@@ -1190,10 +1190,4 @@ FROM node:20-alpine
         assert!(p.is_complete());
     }
 
-    #[test]
-    fn noted_dirs_block_readme_override_logic() {
-        let mut p = ScanProgress::default();
-        p.noted_dirs.push(normalize("/proj/demo-example"));
-        assert!(p.noted_dirs.iter().any(|d| d == &normalize("/proj/demo-example")));
-    }
 }

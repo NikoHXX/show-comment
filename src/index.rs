@@ -299,9 +299,34 @@ fn is_keyword(s: &str) -> bool {
     KEYWORDS.contains(&s)
 }
 
-/// Identifiers on a line for doc lookup, capped.
-/// Prefer call names (`foo(`) over trailing arguments for line-end notes.
+/// True when the line is documentation / comment noise for line-end notes.
+///
+/// Javadoc body lines like ` * <p>` must not be treated as call sites: bare
+/// tag names (`p`) used to resolve via project symbols and attach the wrong doc.
+pub fn is_comment_noise_line(line: &str) -> bool {
+    let t = line.trim_start();
+    if t.is_empty() || t.starts_with("//") || t.starts_with("/*") || t.starts_with("*/") {
+        return true;
+    }
+    // Block-comment / Javadoc continuation: "* …", but not C/Rust deref `*ptr` / `*(`.
+    if t.as_bytes().first() == Some(&b'*') {
+        match t.as_bytes().get(1) {
+            None | Some(b'/') | Some(b' ') | Some(b'\t') | Some(b'<') | Some(b'@') => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Call-site identifiers on a line for doc lookup (`foo(`), capped.
+///
+/// Only names followed by `(` are used. Bare identifiers (including HTML tag
+/// names inside Javadoc such as `<p>`) are ignored — they caused wrong
+/// project-wide symbol hits for short names like `p`.
 pub fn line_identifiers(line: &str) -> Vec<String> {
+    if is_comment_noise_line(line) {
+        return vec![];
+    }
     let code = strip_line_comment(line);
     let mut call_ids = Vec::new();
     let bytes = code.as_bytes();
@@ -324,34 +349,9 @@ pub fn line_identifiers(line: &str) -> Vec<String> {
             i += 1;
         }
     }
-    if !call_ids.is_empty() {
-        call_ids.reverse();
-        call_ids.truncate(IDS_PER_LINE);
-        return call_ids;
-    }
-
-    let mut ids = Vec::new();
-    i = 0;
-    while i < bytes.len() {
-        if (bytes[i].is_ascii_alphabetic() || bytes[i] == b'_')
-            && (i == 0 || !is_ident_byte(bytes[i - 1]))
-        {
-            let start = i;
-            i += 1;
-            while i < bytes.len() && is_ident_byte(bytes[i]) {
-                i += 1;
-            }
-            let name = &code[start..i];
-            if !is_keyword(name) {
-                ids.push(name.to_string());
-            }
-        } else {
-            i += 1;
-        }
-    }
-    ids.reverse();
-    ids.truncate(IDS_PER_LINE);
-    ids
+    call_ids.reverse();
+    call_ids.truncate(IDS_PER_LINE);
+    call_ids
 }
 
 fn strip_line_comment(line: &str) -> &str {
@@ -369,10 +369,6 @@ fn strip_line_comment(line: &str) -> &str {
     line
 }
 
-/// Resolve a doc for `name` from local index or return None.
-pub fn lookup_local<'a>(index: &'a HashMap<String, String>, name: &str) -> Option<&'a str> {
-    index.get(name).map(|s| s.as_str())
-}
 
 #[cfg(test)]
 mod tests {
@@ -397,6 +393,27 @@ mod tests {
     fn prefers_call_name_over_arg() {
         let ids = line_identifiers("  result = userService.findById(id);");
         assert_eq!(ids.first().map(|s| s.as_str()), Some("findById"));
+    }
+
+    #[test]
+    fn ignores_javadoc_html_tags_as_identifiers() {
+        assert!(line_identifiers(" * <p>").is_empty());
+        assert!(line_identifiers(" * </p>").is_empty());
+        assert!(line_identifiers(" * <a href=\"https://example.com\">site</a> note").is_empty());
+        assert!(is_comment_noise_line(" * <p>"));
+        assert!(is_comment_noise_line(" * </p>"));
+        // Still see real calls; deref lines are not treated as Javadoc.
+        assert_eq!(
+            line_identifiers("  *ptr = foo();").first().map(|s| s.as_str()),
+            Some("foo")
+        );
+    }
+
+    #[test]
+    fn ignores_bare_identifiers_without_call() {
+        // Old fallback treated `p` / type names as lookup keys and mixed docs across symbols.
+        assert!(line_identifiers("  int p = 1;").is_empty());
+        assert!(line_identifiers("  User user;").is_empty());
     }
 
     #[test]
