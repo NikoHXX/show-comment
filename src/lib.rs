@@ -403,6 +403,8 @@ impl Plugin for ShowComment {
                 "**/*.properties",
                 "**/*.ini",
                 "**/*.toml",
+                "**/*.bat",
+                "**/*.cmd",
                 "**/*.env",
                 "**/.env",
                 "**/.env.*",
@@ -749,9 +751,9 @@ fn guess_language(path: &str) -> String {
         .next()
         .unwrap_or(path)
         .rsplit_once('.')
-        .map(|(_, e)| e)
-        .unwrap_or("");
-    match ext {
+        .map(|(_, e)| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    match ext.as_str() {
         "java" => "java",
         "kt" | "kts" => "kotlin",
         "js" | "jsx" | "mjs" | "cjs" => "javascript",
@@ -776,6 +778,7 @@ fn guess_language(path: &str) -> String {
         "txt" | "text" => "plaintext",
         "properties" | "ini" | "cfg" | "conf" | "env" => "ini",
         "toml" => "toml",
+        "bat" | "cmd" => "bat",
         _ => "",
     }
     .into()

@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.3.1
+
+### Added
+- Recognize Windows batch files (`.bat` / `.cmd`) as their own language family. Project-tree notes come from leading `REM` / `::` comments, skipping `@echo off`.
+
 ## 0.3.0
 
 ### Fixed

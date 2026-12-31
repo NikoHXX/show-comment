@@ -23,6 +23,8 @@ pub enum LangFamily {
     Config,
     /// Plain `.txt` — first short non-empty line
     PlainText,
+    /// Windows batch — `REM` / `::` line comments
+    Batch,
     Unknown,
 }
 
@@ -37,6 +39,13 @@ pub fn lang_family(language: &str, path: &str) -> LangFamily {
 
     if matches!(lang.as_str(), "python" | "python3") || ext == "py" || ext == "pyi" {
         return LangFamily::Python;
+    }
+    if matches!(
+        lang.as_str(),
+        "bat" | "batch" | "cmd" | "dosbatch" | "windows-batch" | "batcmd"
+    ) || matches!(ext, "bat" | "cmd")
+    {
+        return LangFamily::Batch;
     }
     if matches!(
         lang.as_str(),
@@ -199,6 +208,8 @@ pub const TREE_SOURCE_GLOBS: &[&str] = &[
     "**/Dockerfile",
     "**/Dockerfile.*",
     "**/dockerfile",
+    "**/*.bat",
+    "**/*.cmd",
 ];
 
 /// Common dotenv / deploy env basenames (often gitignored — probe via read, not find_files).
@@ -377,6 +388,7 @@ pub fn doc_above(lines: &[&str], decl_line: usize, family: LangFamily) -> Option
             }
         }
         LangFamily::Sql => doc_above_sql(lines, decl_line),
+        LangFamily::Batch => doc_above_batch(lines, decl_line),
         LangFamily::Markdown | LangFamily::Config | LangFamily::PlainText => None,
         LangFamily::Unknown => doc_above_clike(lines, decl_line)
             .or_else(|| doc_above_hash(lines, decl_line))
@@ -422,6 +434,31 @@ fn doc_above_clike(lines: &[&str], decl_line: usize) -> Option<String> {
         return summarize_doc(&lines[start..i].join("\n"));
     }
     None
+}
+
+fn doc_above_batch(lines: &[&str], decl_line: usize) -> Option<String> {
+    let mut i = decl_line;
+    while i > 0 {
+        let prev = lines[i - 1].trim();
+        if prev.is_empty() {
+            i -= 1;
+            continue;
+        }
+        break;
+    }
+    if i == 0 || batch_comment_text(lines[i - 1]).is_none() {
+        return None;
+    }
+    let mut start = i - 1;
+    while start > 0 && batch_comment_text(lines[start - 1]).is_some() {
+        start -= 1;
+    }
+    let cleaned = lines[start..i]
+        .iter()
+        .filter_map(|l| batch_comment_text(l))
+        .collect::<Vec<_>>()
+        .join("\n");
+    summarize_doc(&cleaned)
 }
 
 fn doc_above_hash(lines: &[&str], decl_line: usize) -> Option<String> {
@@ -582,6 +619,7 @@ pub fn file_top_doc(text: &str, family: LangFamily) -> Option<String> {
         LangFamily::Markdown => return file_top_doc_markdown(text),
         LangFamily::Config => return file_top_doc_config(text),
         LangFamily::PlainText => return file_top_doc_plaintext(text),
+        LangFamily::Batch => return file_top_doc_batch(text),
         LangFamily::CLike => {
             if let Some(doc) = file_top_doc_go_or_ts(text) {
                 return Some(doc);
@@ -820,6 +858,68 @@ fn file_top_doc_config(text: &str) -> Option<String> {
     None
 }
 
+/// File-top note for `.bat` / `.cmd`: skip `@echo off`, then take the first `REM` / `::` block.
+fn file_top_doc_batch(text: &str) -> Option<String> {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let lines: Vec<&str> = text.lines().collect();
+    let mut i = 0;
+    while i < lines.len().min(40) {
+        let t = lines[i].trim();
+        if t.is_empty() || is_batch_preamble(t) {
+            i += 1;
+            continue;
+        }
+        if batch_comment_text(t).is_some() {
+            let mut end = i + 1;
+            while end < lines.len() && batch_comment_text(lines[end]).is_some() {
+                end += 1;
+            }
+            let cleaned = lines[i..end]
+                .iter()
+                .filter_map(|l| batch_comment_text(l))
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join("\n");
+            return summarize_doc(&cleaned);
+        }
+        break;
+    }
+    None
+}
+
+fn is_batch_preamble(line: &str) -> bool {
+    let t = strip_batch_at(line);
+    let lower = t.to_ascii_lowercase();
+    lower == "echo off"
+        || lower == "echo on"
+        || lower.starts_with("echo off ")
+        || lower.starts_with("echo on ")
+}
+
+fn strip_batch_at(line: &str) -> &str {
+    let t = line.trim().trim_start_matches('\u{feff}').trim();
+    t.strip_prefix('@').map(str::trim_start).unwrap_or(t)
+}
+
+/// Text after a batch comment marker (`REM` / `::`), or `None` if the line is not a comment.
+fn batch_comment_text(line: &str) -> Option<String> {
+    let t = strip_batch_at(line);
+    if let Some(rest) = t.strip_prefix("::") {
+        return Some(rest.trim_start_matches(':').trim().to_string());
+    }
+    let lower = t.to_ascii_lowercase();
+    if lower == "rem" {
+        return Some(String::new());
+    }
+    if lower.starts_with("rem") {
+        let after = t.get(3..)?;
+        if after.starts_with(|c: char| c.is_whitespace()) {
+            return Some(after.trim().to_string());
+        }
+    }
+    None
+}
+
 fn file_top_doc_plaintext(text: &str) -> Option<String> {
     for line in text.lines().take(20) {
         let t = line.trim();
@@ -849,9 +949,12 @@ fn is_type_decl(line: &str, family: LangFamily) -> bool {
     match family {
         LangFamily::Python => t.starts_with("class "),
         LangFamily::Hash => t.starts_with("class ") || t.starts_with("module "),
-        LangFamily::Html | LangFamily::Sql | LangFamily::Markdown | LangFamily::Config | LangFamily::PlainText => {
-            false
-        }
+        LangFamily::Html
+        | LangFamily::Sql
+        | LangFamily::Markdown
+        | LangFamily::Config
+        | LangFamily::PlainText
+        | LangFamily::Batch => false,
         LangFamily::Vue => is_type_decl(line, LangFamily::CLike) || is_ts_export_decl(line),
         LangFamily::CLike | LangFamily::Unknown => {
             let keys = [
@@ -1041,6 +1144,50 @@ public class OrderDetailBo {}
         assert_eq!(lang_family("", ".env.development"), LangFamily::Config);
         assert_eq!(lang_family("", "deploy.env"), LangFamily::Config);
         assert_eq!(lang_family("", "notes.txt"), LangFamily::PlainText);
+        assert_eq!(lang_family("", "build.bat"), LangFamily::Batch);
+        assert_eq!(lang_family("", r"D:\tools\BUILD.BAT"), LangFamily::Batch);
+        assert_eq!(lang_family("", "run.cmd"), LangFamily::Batch);
+        assert_eq!(lang_family("bat", "script"), LangFamily::Batch);
+        assert_eq!(lang_family("", "a.sh"), LangFamily::Hash);
+    }
+
+    #[test]
+    fn batch_file_top_skips_echo_off_and_reads_rem() {
+        let src = "@echo off\nREM Build the Windows package\nREM Usage: build.bat\nsetlocal\n";
+        assert_eq!(
+            file_top_doc(src, LangFamily::Batch).as_deref(),
+            Some("Build the Windows package")
+        );
+        let colon = ":: Deploy helper\n:: Keep this script idempotent\necho start\n";
+        assert_eq!(
+            file_top_doc(colon, LangFamily::Batch).as_deref(),
+            Some("Deploy helper")
+        );
+        let after_echo = "echo off\n@REM Quiet install\ncd /d %~dp0\n";
+        assert_eq!(
+            file_top_doc(after_echo, LangFamily::Batch).as_deref(),
+            Some("Quiet install")
+        );
+        // `REMARK` is a command name, not a REM comment.
+        assert_eq!(file_top_doc("REMARK not a comment\n", LangFamily::Batch), None);
+        // Single-colon labels are not comments.
+        assert_eq!(file_top_doc(":start\necho hi\n", LangFamily::Batch), None);
+    }
+
+    #[test]
+    fn doc_above_batch_rem_and_colon() {
+        let rem = "REM Compile sources\ncall mvn package\n";
+        let lines: Vec<&str> = rem.lines().collect();
+        assert_eq!(
+            doc_above(&lines, 1, LangFamily::Batch).as_deref(),
+            Some("Compile sources")
+        );
+        let colon = ":: Restart service\nnet start demo\n";
+        let lines: Vec<&str> = colon.lines().collect();
+        assert_eq!(
+            doc_above(&lines, 1, LangFamily::Batch).as_deref(),
+            Some("Restart service")
+        );
     }
 
     #[test]

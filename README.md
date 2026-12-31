@@ -11,7 +11,7 @@ OpenIDEA plugin: line-end docs and Project-tree notes.
 |-------------|---------------|
 | Maven 模块目录 | `pom.xml` `<description>` |
 | 包目录 | `package-info.java` |
-| 源码文件（Java / Go / TS / Vue / Markdown 等） | 文件头或类型文档注释 |
+| 源码文件（Java / Go / TS / Vue / Markdown / `.bat` / `.cmd` 等） | 文件头或类型文档注释 |
 | README / `.editorconfig` / `AGENTS.md` / `.env*` | 标题或首行注释 |
 | 外部表 | `*.tree.tsv` / `*.json.tsv` |
 

@@ -1,6 +1,6 @@
 id = "nikohxx.show-comment"
 name = "Show Comment"
-version = "0.3.0"
+version = "0.3.1"
 description = """
 在编辑器行末显示文档注释，并在项目树节点旁显示备注。
 
@@ -8,7 +8,7 @@ description = """
 • Maven / Gradle 模块 ← pom.xml、build.gradle(.kts) 的 description / name
 • 容器镜像 ← Dockerfile / Dockerfile.* 的 LABEL 或文件头注释
 • Java 包目录 ← package-info.java
-• 源码文件 ← Java / Kotlin / Go / TypeScript / Vue / Python 等文件头或类型文档注释
+• 源码文件 ← Java / Kotlin / Go / TypeScript / Vue / Python / `.bat` / `.cmd` 等文件头或类型文档注释
 • 文档与配置 ← README、AGENTS.md、.editorconfig、.env*
 • 外部备注表 ← *.tree.tsv / *.json.tsv
 
@@ -21,6 +21,9 @@ description = """
 Line-end documentation hints and Project-tree notes for OpenIDEA.
 """
 change-notes = """
+0.3.1
+• 新增 Windows 批处理识别：`.bat` / `.cmd` 作为独立语言族，项目树备注读取文件头 `REM` / `::` 注释，并跳过 `@echo off`
+
 0.3.0
 • 修复行末注释串文：仅解析调用点 foo(；跳过 Javadoc/注释行，避免把 <p> 当成符号 p 去全库匹配并贴上无关文档
 • 去掉跨文件解析的 ±5 行滑动与整文件 name(/name  子串扫描，避免短名误贴无关注释

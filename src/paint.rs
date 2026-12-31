@@ -59,6 +59,7 @@ pub fn refresh_file(
             | LangFamily::Hash
             | LangFamily::Html
             | LangFamily::Sql
+            | LangFamily::Batch
     ) {
         host::set_decorations(path, DECORATION_SET, &[])?;
         return Ok(());
@@ -307,6 +308,20 @@ class Demo {
         let decos = host.decorations();
         let items = decos.get(&("show-comment".into(), "/project/a.rs".into())).expect("set");
         assert!(items.is_empty());
+    }
+
+    #[test]
+    fn batch_file_skips_line_end_notes() {
+        let host = MockHost::install().with_capabilities(&["project.read", "editor.read"]);
+        let src = "@echo off\nREM Build the Windows package\ncall mvn package\n";
+        host.open_editor("/project/build.bat", "bat", src, &[]);
+        let cfg = Config::default();
+        refresh_file("/project/build.bat", src, "bat", None, &cfg).unwrap();
+        let decos = host.decorations();
+        let items = decos
+            .get(&("show-comment".into(), "/project/build.bat".into()))
+            .expect("set");
+        assert!(items.is_empty(), "{items:?}");
     }
 
     #[test]

@@ -66,7 +66,8 @@ fn declaration_names(line: &str, family: LangFamily) -> Vec<String> {
         | LangFamily::Vue
         | LangFamily::Markdown
         | LangFamily::Config
-        | LangFamily::PlainText => {}
+        | LangFamily::PlainText
+        | LangFamily::Batch => {}
         LangFamily::CLike | LangFamily::Unknown => {
             push_after_kw(
                 &mut names,

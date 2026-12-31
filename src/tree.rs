@@ -614,7 +614,7 @@ fn expand_child_exts(rel: &str) -> &'static [&'static str] {
         &["java", "kt", "kts", "go", "rs", "py", "ts", "tsx", "js", "vue", "cs"]
     } else {
         // Module / resources roots — keep a short list, not 14 host walks.
-        &["java", "kt", "kts", "xml", "md", "ts", "js", "py", "go", "rs"]
+        &["java", "kt", "kts", "xml", "md", "ts", "js", "py", "go", "rs", "bat", "cmd"]
     }
 }
 
